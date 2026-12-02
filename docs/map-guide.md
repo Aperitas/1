@@ -83,6 +83,7 @@
 | POST | `/admin/maps/` | 新建地图 | 管理员 |
 | PUT | `/admin/maps/{id}` | 修改（只传要改的字段） | 管理员 |
 | POST | `/admin/maps/upload` | 上传点云 / 栅格文件 | 管理员 |
+| POST | `/admin/maps/import-package` | 导入车端地图包（PCD+PGM+YAML 一次传，坐标系不变，见 §24） | 管理员 |
 | DELETE | `/admin/maps/{id}/files/{kind}` | 删除某一类文件（`pointcloud` / `grid`） | 管理员 |
 | DELETE | `/admin/maps/{id}` | 删除地图（有站点/路径点/普通路线时拒绝） | 管理员 |
 | GET | `/admin/maps/{id}/cars` | 地图上的车 | 登录用户 |
@@ -1001,4 +1002,97 @@ python3 -m agv_client --config client.json          # 常驻（systemd 托管）
 - 没有 roscore 时自动降级为「只上报 + 只打印指令」；
 - 执行 `start` 时才会 `GET /api/cars/{id}/paths/{pid}/points?frame=pc` 拉坐标；
 - 导航栈消费 `ros_path_topic`（默认 `/agv/path`，`nav_msgs/Path`），停车发 `/agv/stop` + `/cmd_vel` 零速。
+
+---
+
+## 24. 车端地图包导入（`POST /admin/maps/import-package`）
+
+### 24.1 为什么需要单独一个接口
+
+车端建图会产出**两套坐标**：
+
+| 文件 | 坐标系 | 说明 |
+|---|---|---|
+| `FAST_LIO/PCD/scans.pcd` | `camera_init` | FAST-LIO 原始点云，地面未找平，原点是建图起点 |
+| `maps/<name>/<name>_cloud.pcd` | `map` | 做过 `camera_init→map` + **地面自动找平**，车端导航实际用它 |
+| `maps/<name>/<name>.pgm/.yaml` | `map` | `map_server` 栅格，`yaml.origin` = 左下角 + `resolution` |
+
+§19 的 `upload-pointcloud` 接收的是 `scans.pcd`（`camera_init` 系），后端自己降采样 + 投影生成栅格。
+而车端导航用的是 `map` 系，两者差一个找平变换 ⇒ 前端画的路线交给车端会偏。
+
+**所以要传车端实际使用的那一套产物**，本接口接收后**不做任何坐标变换**，只把
+`yaml.origin / resolution` 如实写进地图记录。
+
+### 24.2 请求（multipart/form-data）
+
+| 字段 | 必填 | 说明 |
+|---|---|---|
+| `file_pcd` | 是 | `<name>_cloud.pcd`（`map` 系，0.10m 体素） |
+| `file_grid` | 否 | `<name>.pgm`（ROS 语义：0=占用 / 254=空闲 / 205=未知），也接受 `.png` |
+| `file_meta` | 否 | `<name>.yaml`（`resolution` / `origin` / `negate` / 阈值） |
+| `name` | 是 | 地图名称（通常=车端包名） |
+| `map_id` | 否 | 指定ID；不传自增，已存在返回 400 |
+| `leaf_size` | 否 | 再降采样（米），默认 **0=原样**（已 0.10m 体素） |
+| `grid_resolution` | 否 | 不传则用 yaml 的 `resolution`，再缺省 0.05 |
+| `left_top_lon/lat`、`right_bottom_lon/lat` | 否 | 区域角点（前端叠加天地图用） |
+
+处理逻辑：
+
+1. PCD 读入（可选再降采样），回填 `pointcloud_point_count` / `pc_min_*` / `pc_max_*`；
+2. `pgm` 按 yaml 阈值转成前端直观的 RGBA PNG：占用=深灰、空闲=白、未知=透明
+   （**尺寸与像素布局不变**，所以 `grid_width/height` 与车端 PGM 完全一致）；
+3. `origin`（图像左下角 + yaw）换算成后端「图像左上角」的 `grid_origin_x/y`：
+
+   ```
+   tx = origin_x - H * res * sin(yaw)      # grid_origin_x
+   ty = origin_y + H * res * cos(yaw)      # grid_origin_y
+   ```
+
+   `yaw ≠ 0` 时写入 `tf_rot_deg`（后端三轴模型与 `map_server` 的相似变换同构，
+   `像素 ↔ 点云` 换算误差为 0）；
+4. 同时落一份 `map_{id}_ros.pgm/.yaml`，`manifest.ros_map` 直接可复用；
+5. 任一步失败回滚：删掉地图记录与半成品文件。
+
+### 24.3 返回里的关键字段
+
+```json
+{
+  "id": 10, "name": "lab01",
+  "grid_origin_x": -6.684617, "grid_origin_y": 105.504839,
+  "grid_resolution": 0.05, "grid_width": 500, "grid_height": 2171,
+  "stats": {
+    "frame_source": "ros_yaml",          // ros_yaml=坐标系与车端一致；generated/image_bbox=可能偏
+    "before_points": 452544, "after_points": 452544,
+    "yaw_deg": 0.0,
+    "ros_files": { "pgm_url": "/static/maps/map_10_ros.pgm", "yaml_url": "/static/maps/map_10_ros.yaml" },
+    "warnings": []
+  }
+}
+```
+
+> `frame_source` 不是 `ros_yaml` 时，`warnings` 会提示原因（通常是没有传 `<name>.yaml`）。
+
+### 24.4 车端一条命令搞定
+
+```bash
+# 上传（PCD + PGM + YAML 自动一起传）
+python3 -m agv_client -c client.json --upload-map lab01 \
+    --bounds 113.96860 22.60425 113.96888 22.60403
+
+# 看本机有哪些包 / 与后端是否一致 / 把后端图拉回本机
+python3 -m agv_client -c client.json --list-local-maps
+python3 -m agv_client -c client.json --map-diff
+python3 -m agv_client -c client.json --pull-map 10 --as lab01
+# → maps/lab01/{lab01_cloud.pcd, lab01.pgm, lab01.yaml}
+# → roslaunch go2_mid360_nav navigation.launch map_name:=lab01
+```
+
+### 24.5 与 §19 `upload-pointcloud` 怎么选
+
+| 场景 | 用哪个 |
+|---|---|
+| 手上只有 `FAST_LIO/PCD/scans.pcd` | §19 `upload-pointcloud` |
+| 车端已跑完 `stop_mapping.sh`，有 `maps/<name>/` | **本节 `import-package`**（坐标系与车端一致） |
+| 想改栅格模式/翻转/重画 | `POST /admin/maps/{id}/grid/regenerate` |
+
 

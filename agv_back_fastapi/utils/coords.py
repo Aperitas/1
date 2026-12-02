@@ -403,12 +403,36 @@ def get_ros_frame(map_obj):
             "请先 reset transform 再导出 ROS 地图" % (resolution, grid_res)
         )
 
-    if map_obj.pc_min_x is None or map_obj.pc_min_y is None:
-        return None, "缺少点云包围盒（pc_min_x / pc_min_y），请先做点云处理"
+    yaw = math.atan2(d, a)
+
+    # 优先用「栅格帧」推导（导出的车端地图包 origin 来自 ROS yaml，栅格范围可能小于点云包围盒，
+    # 用 pc_min/max 会把栅格画歪）；无镜像时才这么做，有镜像仍走历史逻辑保证兼容
+    has_grid_frame = bool(
+        map_obj.grid_width and map_obj.grid_height
+        and map_obj.grid_origin_x is not None and map_obj.grid_origin_y is not None
+        and not bool(getattr(map_obj, "grid_flip_x", False))
+        and not bool(getattr(map_obj, "grid_flip_y", False))
+    )
+    if has_grid_frame:
+        height = float(map_obj.grid_height)
+        top_left_x = float(map_obj.grid_origin_x)
+        top_left_y = float(map_obj.grid_origin_y)
+        # 图像 (0, H) 即左下角
+        origin_x = top_left_x + resolution * math.sin(yaw) * height
+        origin_y = top_left_y - resolution * math.cos(yaw) * height
+    elif map_obj.pc_min_x is not None and map_obj.pc_min_y is not None:
+        top_left_x = float(map_obj.pc_min_x)
+        top_left_y = float(map_obj.pc_max_y)
+        origin_x = float(map_obj.pc_min_x)
+        origin_y = float(map_obj.pc_min_y)
+    else:
+        return None, "缺少栅格帧或点云包围盒（pc_min_x / pc_min_y），请先做点云处理"
 
     return {
         "resolution": float(resolution),
-        "yaw": math.atan2(d, a),
-        "origin_x": float(map_obj.pc_min_x),
-        "origin_y": float(map_obj.pc_min_y),
+        "yaw": yaw,
+        "origin_x": origin_x,
+        "origin_y": origin_y,
+        "top_left_x": top_left_x,
+        "top_left_y": top_left_y,
     }, None

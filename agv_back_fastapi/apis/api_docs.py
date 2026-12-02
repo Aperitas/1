@@ -102,6 +102,8 @@ PATH_TABLE = section("### 17.7")
 PATH_CREATE_DESC = "\n\n---\n\n".join(x for x in (POINT_NODES, NODE_TYPES, PATH_TABLE) if x)
 PATH_UPDATE_DESC = PATH_CREATE_DESC
 MAP_ONE_SHOT = section("## 19.")
+# 车端地图包导入：沿用「一步建图」章节（§19），并在接口 docstring 里补充字段对照
+MAP_IMPORT = MAP_ONE_SHOT
 CAR_POSE = section("## 20.")
 CAR_MANIFEST = section("## 23.")
 MAP_ROS = section("## 21.")

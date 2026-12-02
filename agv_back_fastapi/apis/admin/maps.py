@@ -14,14 +14,14 @@ from core.logger import logger
 from schemas.map import MapCreate, MapUpdate, MapOut, MapTransformIn
 from schemas.resp import ApiResponse
 from apis.api_docs import (
-    MAP_COORDS, MAP_ONE_SHOT, MAP_PROCESS, MAP_READ, MAP_ROS, MAP_TRANSFORM,
+    MAP_COORDS, MAP_IMPORT, MAP_ONE_SHOT, MAP_PROCESS, MAP_READ, MAP_ROS, MAP_TRANSFORM,
     MAP_UPLOAD, MAP_WRITE, GRID_REGENERATE_DESC,
 )
 from utils.resp_code import resp_200, resp_400, resp_500
 from utils.patch import clean_update
 from utils.pcd import (
-    PcdFormatError, build_grid, build_grid_in_frame, read_pcd_xyz,
-    voxel_downsample, write_pcd_binary, write_pgm, write_png,
+    PcdFormatError, build_grid, build_grid_in_frame, pgm_to_grid_rgba, png_size,
+    read_pcd_xyz, read_pgm, voxel_downsample, write_pcd_binary, write_pgm, write_png,
 )
 from utils.coords import (
     convert as convert_coords, corners_lonlat, corners_pc, get_transform,
@@ -86,6 +86,58 @@ def _apply_corner_fields(payload: dict) -> dict:
     if right_bottom_lat is not None:
         payload["lat_min"] = right_bottom_lat
     return payload
+
+
+def _parse_ros_map_yaml(text: str) -> dict:
+    """解析 ROS map_server 的 yaml（只取需要的键，不引入 PyYAML）
+
+    返回 {image, resolution, origin:[x,y,yaw], negate, occupied_thresh, free_thresh}
+    """
+    out = {}
+    for raw_line in (text or "").splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line or ":" not in line:
+            continue
+        key, value = line.split(":", 1)
+        key = key.strip()
+        value = value.strip().strip("\"'")
+        if key == "image":
+            out["image"] = value
+        elif key == "origin":
+            try:
+                values = [float(v) for v in value.strip("[]").split(",")]
+                if len(values) >= 3:
+                    out["origin"] = values[:3]
+            except ValueError:
+                pass
+        elif key == "resolution":
+            try:
+                out["resolution"] = float(value)
+            except ValueError:
+                pass
+        elif key == "negate":
+            try:
+                out["negate"] = int(value)
+            except ValueError:
+                pass
+        elif key in ("occupied_thresh", "free_thresh"):
+            try:
+                out[key] = float(value)
+            except ValueError:
+                pass
+    return out
+
+
+def _ros_origin_to_tf(origin_x: float, origin_y: float, yaw: float,
+                      height: int, resolution: float):
+    """ROS yaml 的 origin（图像**左下角** + yaw）-> 后端「图像左上角(0,0)」的 (tx, ty)
+
+    后端模型：x = s*cos(y)*px + s*sin(y)*py + tx、y = s*sin(y)*px - s*cos(y)*py + ty，
+    与 map_server 的相似变换同构，因此只需把左上角换算出来即可。
+    """
+    tx = float(origin_x) - float(height) * float(resolution) * math.sin(yaw)
+    ty = float(origin_y) + float(height) * float(resolution) * math.cos(yaw)
+    return tx, ty
 
 
 def _cleanup_created_map(session: Session, map_obj, written):
@@ -751,6 +803,290 @@ async def create_map_from_pointcloud(
             logger.warning("清理临时点云失败 %s: %s" % (temp_path, exc))
 
 
+@router.post("/import-package", summary="导入车端地图包（PCD + PGM/YAML 一次传，坐标系保持不变）",
+             description=MAP_IMPORT)
+async def import_map_package(
+        file_pcd: UploadFile = File(..., description="点云 PCD（车端 maps/<name>/<name>_cloud.pcd，map 系）"),
+        file_grid: Optional[UploadFile] = File(
+            None, description="栅格图：.pgm（ROS map_server 语义，推荐）或 .png（前端展示图）"),
+        file_meta: Optional[UploadFile] = File(
+            None, description="ROS 地图 yaml（含 image / resolution / origin / negate / 阈值）"),
+        name: str = Form(..., description="地图名称（通常用车端地图包名，如 lab01）"),
+        map_id: Optional[int] = Form(None, description="指定地图ID；不传则自增；已存在返回 400"),
+        description: Optional[str] = Form(None, description="地图描述"),
+        map_type: str = Form("local", description="地图类型，默认 local"),
+        center_lon: Optional[float] = Form(None, description="地图中心经度（默认南科大基准）"),
+        center_lat: Optional[float] = Form(None, description="地图中心纬度（默认南科大基准）"),
+        zoom: Optional[int] = Form(None, description="默认缩放级别（默认 17）"),
+        left_top_lon: Optional[float] = Form(None, description="区域左上角经度（西边界）"),
+        left_top_lat: Optional[float] = Form(None, description="区域左上角纬度（北边界）"),
+        right_bottom_lon: Optional[float] = Form(None, description="区域右下角经度（东边界）"),
+        right_bottom_lat: Optional[float] = Form(None, description="区域右下角纬度（南边界）"),
+        leaf_size: float = Form(0.0, description="体素降采样（米）；0=原样保留（车端 cloud.pcd 通常已 0.10m 体素）"),
+        grid_resolution: Optional[float] = Form(
+            None, description="栅格分辨率（米/像素）；不传则用 yaml 的 resolution，再缺省 0.05"),
+        grid_mode: str = Form("occupancy", description="没有栅格图时自动生成的模式：occupancy / height"),
+        z_low: float = Form(0.15, description="自动生成栅格时的障碍下限（相对地面，米）"),
+        z_high: float = Form(1.8, description="自动生成栅格时的障碍上限（相对地面，米）"),
+        session: Session = Depends(get_session),
+        user: Users = Depends(get_current_user)
+):
+    """把车端 `go2_mid360_nav/maps/<name>/` 的地图包**一次性**导入后端，**不做任何坐标变换**。
+
+    与 `POST /admin/maps/upload-pointcloud`（传 `FAST_LIO/PCD/scans.pcd`，camera_init 系）
+    的区别：本接口要求传**车端导航实际使用的那一份**产物（map 系，地面已找平）：
+
+    | 参数 | 车端文件 | 说明 |
+    |---|---|---|
+    | `file_pcd` | `<name>_cloud.pcd` | 定位用点云（map 系，0.10m 体素） |
+    | `file_grid` | `<name>.pgm` | 栅格（0=占用 / 254=空闲 / 205=未知） |
+    | `file_meta` | `<name>.yaml` | 提供 `resolution` 与 `origin`，坐标系才对得上 |
+
+    处理逻辑：
+
+    1. PCD 读入（`leaf_size=0` 原样保留；传 0.05 可再降采样）；
+    2. PGM 按 yaml 的 `occupied_thresh` / `free_thresh` / `negate` 转成前端直观 RGBA PNG
+       （占用=深灰、空闲=白、未知=透明），**尺寸与像素布局不变**；
+    3. `origin`（图像**左下角** + yaw）换算成后端「图像左上角」的 `grid_origin_x/y`，
+       yaw 写入 `tf_rot_deg`——后端的三轴模型与 map_server 的相似变换同构，像素↔点云完全自洽；
+    4. 同时落一份 `map_{id}_ros.pgm/.yaml`，车端 `manifest.ros_map` 可直接复用；
+    5. 任一步失败回滚：删除地图记录与半成品文件。
+
+    之后前端画的路线坐标 = 车端 `map` 系坐标，`navigation.launch` 直接可用，无需二次配准。
+    """
+    if not user.isAdmin:
+        return resp_400(msg="仅管理员可操作")
+    if map_type not in VALID_MAP_TYPES:
+        return resp_400(msg="map_type 只能是 %s" % sorted(VALID_MAP_TYPES))
+    if grid_mode not in ("occupancy", "height"):
+        return resp_400(msg="grid_mode 只能是 occupancy 或 height")
+    if map_id is not None and session.get(Map, map_id) is not None:
+        return resp_400(msg="地图ID %d 已存在，请换一个或留空让系统自增" % map_id)
+    if leaf_size is not None and leaf_size < 0:
+        return resp_400(msg="leaf_size 不能为负（0=不降采样）")
+    if grid_resolution is not None and grid_resolution <= 0:
+        return resp_400(msg="grid_resolution 必须大于 0")
+
+    pcd_suffix = os.path.splitext(file_pcd.filename or "")[1].lower()
+    if pcd_suffix != ".pcd":
+        return resp_400(msg="file_pcd 只支持 .pcd（DATA=ascii / binary）")
+    grid_suffix = os.path.splitext(file_grid.filename or "")[1].lower() if file_grid else None
+    if grid_suffix and grid_suffix not in (".pgm", ".png"):
+        return resp_400(msg="file_grid 只支持 .pgm（ROS 语义，推荐）或 .png")
+
+    started = time.time()
+    stem = _safe_stem(name or file_pcd.filename)
+    temp_dir = os.path.join(MAP_UPLOAD_DIR, "_tmp_%s" % uuid.uuid4().hex)
+    os.makedirs(temp_dir, exist_ok=True)
+    written = []
+    map_obj = None
+
+    def _save(upload, filename):
+        path = os.path.join(temp_dir, filename)
+        with open(path, "wb") as buffer:
+            shutil.copyfileobj(upload.file, buffer)
+        if not os.path.exists(path) or os.path.getsize(path) == 0:
+            raise ValueError("%s 上传内容为空" % (upload.filename or filename))
+        return path
+
+    try:
+        # ---------- 1) 三个文件先落到临时目录 ----------
+        pcd_temp = await run_in_threadpool(_save, file_pcd, "cloud" + pcd_suffix)
+        grid_temp = None
+        if file_grid is not None:
+            grid_temp = await run_in_threadpool(_save, file_grid, "grid" + grid_suffix)
+        meta = {}
+        if file_meta is not None:
+            raw_meta = await file_meta.read()
+            try:
+                meta = _parse_ros_map_yaml(raw_meta.decode("utf-8", errors="replace"))
+            except Exception as exc:
+                logger.warning("解析 ROS 地图 yaml 失败：%s" % exc)
+
+        # ---------- 2) 点云 ----------
+        xyz = read_pcd_xyz(pcd_temp)
+        before_points = int(len(xyz))
+        before_size = os.path.getsize(pcd_temp)
+        pts = voxel_downsample(xyz, leaf_size) if leaf_size and leaf_size > 0 else xyz
+        after_points = int(len(pts))
+
+        # ---------- 3) 先建记录拿 id（指定 map_id 时直接用它） ----------
+        map_fields = {
+            "name": name,
+            "description": description,
+            "map_type": map_type,
+            "center_lon": center_lon if center_lon is not None else 113.9686,
+            "center_lat": center_lat if center_lat is not None else 22.6042,
+            "zoom": zoom if zoom is not None else 17,
+            "lon_min": left_top_lon,
+            "lat_max": left_top_lat,
+            "lon_max": right_bottom_lon,
+            "lat_min": right_bottom_lat,
+        }
+        if map_id is not None:
+            map_fields["id"] = map_id
+        map_obj = Map(**map_fields)
+        error = _validate_map_object(map_obj, session)
+        if error:
+            return resp_400(msg=error)
+        session.add(map_obj)
+        session.commit()
+        session.refresh(map_obj)
+
+        # ---------- 4) 写点云 ----------
+        pc_path = os.path.join(MAP_UPLOAD_DIR, "map_%d_pc_%s.pcd" % (map_obj.id, stem))
+        write_pcd_binary(pc_path, pts)
+        written.append(pc_path)
+
+        # ---------- 5) 栅格：优先用 PGM+YAML，没有则从点云生成 ----------
+        now = datetime.now()
+        origin = meta.get("origin")
+        yaw_deg = 0.0
+        warnings = []
+        if grid_temp:
+            if grid_suffix == ".pgm":
+                img = read_pgm(grid_temp)
+                grid_height, grid_width = int(img.shape[0]), int(img.shape[1])
+                rgba = pgm_to_grid_rgba(
+                    img,
+                    occupied_thresh=float(meta.get("occupied_thresh", 0.65)),
+                    free_thresh=float(meta.get("free_thresh", 0.196)),
+                    negate=bool(meta.get("negate", 0)),
+                )
+                grid_path = os.path.join(MAP_UPLOAD_DIR, "map_%d_grid_%s_from_ros.png" % (map_obj.id, stem))
+                write_png(grid_path, rgba)
+            else:
+                grid_width, grid_height = png_size(grid_temp)
+                grid_path = os.path.join(MAP_UPLOAD_DIR, "map_%d_grid_%s.png" % (map_obj.id, stem))
+                shutil.copyfile(grid_temp, grid_path)
+            written.append(grid_path)
+
+            resolution = float(grid_resolution or meta.get("resolution") or 0.05)
+            if origin:
+                tx, ty = _ros_origin_to_tf(origin[0], origin[1], float(origin[2]), grid_height, resolution)
+                yaw_deg = math.degrees(float(origin[2]))
+                frame_source = "ros_yaml"
+            else:
+                tx, ty = float(pts[:, 0].min()), float(pts[:, 1].max())
+                frame_source = "image_bbox"
+                warnings.append("未提供 ROS yaml 的 origin，栅格左上角按点云包围盒对齐；"
+                                "若与车端导航不一致，请补传 <name>.yaml")
+            if abs(yaw_deg) > 1e-9:
+                warnings.append("yaml 的 origin 含 yaw=%.3f°，已写入 tf_rot_deg（像素↔点云仍自洽）" % yaw_deg)
+        else:
+            resolution = float(grid_resolution or 0.05)
+            pixels, gmeta = build_grid(pts, resolution=resolution, mode=grid_mode,
+                                       z_low=z_low, z_high=z_high)
+            grid_height, grid_width = int(gmeta["height"]), int(gmeta["width"])
+            grid_path = os.path.join(
+                MAP_UPLOAD_DIR, "map_%d_grid_auto_%sm.png" % (map_obj.id, str(resolution).replace(".", "_")))
+            write_png(grid_path, pixels)
+            written.append(grid_path)
+            tx, ty = float(gmeta["origin_x"]), float(gmeta["origin_y"])
+            frame_source = "generated"
+            warnings.append("未上传栅格图，已用点云自动生成（camera_init 语义）；"
+                            "要与车端导航严格一致，请改传 <name>.pgm + <name>.yaml")
+
+        # ---------- 6) 顺便落一份 ROS 规范文件，供 manifest.ros_map 复用 ----------
+        ros_files = None
+        if grid_temp and grid_suffix == ".pgm":
+            ros_pgm = os.path.join(MAP_UPLOAD_DIR, "map_%d_ros.pgm" % map_obj.id)
+            ros_yaml = os.path.join(MAP_UPLOAD_DIR, "map_%d_ros.yaml" % map_obj.id)
+            shutil.copyfile(grid_temp, ros_pgm)
+            if not origin:
+                lb_x = float(tx) + float(grid_height) * resolution * math.sin(math.radians(yaw_deg))
+                lb_y = float(ty) - float(grid_height) * resolution * math.cos(math.radians(yaw_deg))
+                origin = [lb_x, lb_y, math.radians(yaw_deg)]
+            with open(ros_yaml, "w", encoding="utf-8") as f:
+                f.write(
+                    "image: %s\n" % os.path.basename(ros_pgm)
+                    + "resolution: %s\n" % resolution
+                    + "origin: [%.6f, %.6f, %.6f]\n" % (float(origin[0]), float(origin[1]), float(origin[2]))
+                    + "negate: %d\n" % int(meta.get("negate", 0))
+                    + "occupied_thresh: %s\n" % float(meta.get("occupied_thresh", 0.65))
+                    + "free_thresh: %s\n" % float(meta.get("free_thresh", 0.196))
+                )
+            written.extend([ros_pgm, ros_yaml])
+            ros_files = {"pgm_url": _file_url(ros_pgm), "yaml_url": _file_url(ros_yaml)}
+
+        # ---------- 7) 回填地图字段 ----------
+        map_obj.pointcloud_file_path = pc_path
+        map_obj.pointcloud_file_type = "pcd"
+        map_obj.pointcloud_file_size = os.path.getsize(pc_path)
+        map_obj.pointcloud_file_upload_time = now
+        map_obj.pointcloud_point_count = after_points
+        map_obj.pc_min_x = float(pts[:, 0].min())
+        map_obj.pc_max_x = float(pts[:, 0].max())
+        map_obj.pc_min_y = float(pts[:, 1].min())
+        map_obj.pc_max_y = float(pts[:, 1].max())
+        map_obj.pc_min_z = float(pts[:, 2].min())
+        map_obj.pc_max_z = float(pts[:, 2].max())
+        map_obj.grid_file_path = grid_path
+        map_obj.grid_file_type = "png"
+        map_obj.grid_file_size = os.path.getsize(grid_path)
+        map_obj.grid_file_upload_time = now
+        map_obj.grid_resolution = float(resolution)
+        map_obj.grid_width = int(grid_width)
+        map_obj.grid_height = int(grid_height)
+        map_obj.grid_origin_x = float(tx)
+        map_obj.grid_origin_y = float(ty)
+        map_obj.grid_flip_x = False
+        map_obj.grid_flip_y = False
+        # 只有 yaw 需要显式写 tf_rot_deg；tx/ty 留空以便回退到 grid_origin_*
+        map_obj.tf_scale = None
+        map_obj.tf_rot_deg = float(yaw_deg) if abs(yaw_deg) > 1e-9 else None
+        map_obj.tf_tx = None
+        map_obj.tf_ty = None
+        map_obj.tf_pitch_deg = None
+        map_obj.tf_roll_deg = None
+        map_obj.tf_affine = None
+        session.add(map_obj)
+        session.commit()
+        session.refresh(map_obj)
+
+        payload = _map_payload(map_obj)
+        payload["stats"] = {
+            "before_points": before_points,
+            "after_points": after_points,
+            "before_size": before_size,
+            "after_size": map_obj.pointcloud_file_size,
+            "leaf_size": float(leaf_size or 0.0),
+            "grid_width": int(grid_width),
+            "grid_height": int(grid_height),
+            "grid_resolution": float(resolution),
+            "grid_origin_x": float(tx),
+            "grid_origin_y": float(ty),
+            "yaw_deg": round(float(yaw_deg), 6),
+            "frame_source": frame_source,
+            "ros_yaml": meta or None,
+            "ros_files": ros_files,
+            "warnings": warnings,
+            "elapsed_ms": int((time.time() - started) * 1000),
+        }
+        logger.info("导入车端地图包成功: map_id=%s %s 点=%s→%s 栅格=%dx%d@%.3fm frame=%s" % (
+            map_obj.id, stem, before_points, after_points, grid_width, grid_height, resolution, frame_source))
+        return resp_200(msg="地图包导入成功", data=payload)
+
+    except PcdFormatError as e:
+        session.rollback()
+        _cleanup_created_map(session, map_obj, written)
+        return resp_400(msg=str(e))
+    except ValueError as e:
+        session.rollback()
+        _cleanup_created_map(session, map_obj, written)
+        return resp_400(msg=str(e))
+    except Exception as e:
+        session.rollback()
+        _cleanup_created_map(session, map_obj, written)
+        logger.error("导入车端地图包失败: %s" % e)
+        return resp_500(msg="导入失败: %s" % str(e))
+    finally:
+        try:
+            if os.path.isdir(temp_dir):
+                shutil.rmtree(temp_dir, ignore_errors=True)
+        except Exception as exc:
+            logger.warning("清理临时目录失败 %s: %s" % (temp_dir, exc))
+
 @router.get("/{map_id}/ros-map", summary="导出 ROS map_server 用的地图（.pgm + .yaml）", description=MAP_ROS)
 async def export_ros_map(
         map_id: int = ApiPath(..., description="地图ID"),
@@ -792,8 +1128,6 @@ async def export_ros_map(
     frame, frame_error = get_ros_frame(map_obj)
     if frame_error:
         return resp_400(msg=frame_error)
-    if map_obj.pc_max_y is None:
-        return resp_400(msg="缺少点云包围盒（pc_max_y），请先做点云处理")
 
     resolution = float(map_obj.grid_resolution)
     width = int(map_obj.grid_width)
@@ -801,11 +1135,11 @@ async def export_ros_map(
 
     try:
         xyz = read_pcd_xyz(src)
-        # 规范方向：第 0 行 = pc_max_y（北），第 0 列 = pc_min_x（西），与镜像设置无关
+        # 规范方向：第 0 行 = 栅格帧的北边界，第 0 列 = 西边界（由 get_ros_frame 给出左上角）
         img = build_grid_in_frame(
             xyz,
-            origin_x=float(map_obj.pc_min_x),
-            origin_y=float(map_obj.pc_max_y),
+            origin_x=float(frame["top_left_x"]),
+            origin_y=float(frame["top_left_y"]),
             width=width,
             height=height,
             resolution=resolution,

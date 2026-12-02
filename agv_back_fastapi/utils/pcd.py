@@ -301,3 +301,89 @@ def write_pgm(path: str, img: np.ndarray) -> None:
     with open(path, "wb") as f:
         f.write(header)
         f.write(data.tobytes())
+
+
+def read_pgm(path: str) -> np.ndarray:
+    """读 PGM（P5 二进制 / P2 ASCII），返回 (height, width) uint8
+
+    ROS map_server 约定取值：0=占用、254=空闲、205=未知（具体阈值见同名 yaml）。
+    """
+    with open(path, "rb") as f:
+        raw = f.read()
+    if not raw:
+        raise PcdFormatError("PGM 文件为空")
+
+    # ---- 解析头部：magic / width / height / maxval（支持 # 注释）----
+    tokens = []
+    pos = 0
+    while len(tokens) < 4:
+        while pos < len(raw) and raw[pos:pos + 1].isspace():
+            pos += 1
+        if pos >= len(raw):
+            raise PcdFormatError("PGM 头部不完整")
+        if raw[pos:pos + 1] == b"#":
+            while pos < len(raw) and raw[pos:pos + 1] not in (b"\n", b"\r"):
+                pos += 1
+            continue
+        start = pos
+        while pos < len(raw) and not raw[pos:pos + 1].isspace():
+            pos += 1
+        tokens.append(raw[start:pos])
+
+    magic = tokens[0].upper()
+    if magic not in (b"P5", b"P2"):
+        raise PcdFormatError("只支持 P5/P2 的 PGM（当前 %s）" % magic.decode("ascii", "replace"))
+    try:
+        width, height, maxval = int(tokens[1]), int(tokens[2]), int(tokens[3])
+    except (TypeError, ValueError):
+        raise PcdFormatError("PGM 头部宽高/亮度不是数字")
+    if width <= 0 or height <= 0:
+        raise PcdFormatError("PGM 宽高必须大于 0")
+    if maxval > 255:
+        raise PcdFormatError("暂不支持 16 位 PGM（maxval=%d），请转成 8 位" % maxval)
+
+    if magic == b"P5":
+        pos += 1  # maxval 后紧跟一个空白字符，数据紧接其后
+        data = raw[pos:pos + width * height]
+        if len(data) < width * height:
+            raise PcdFormatError("PGM 数据不完整（期望 %d 字节，实际 %d）" % (width * height, len(data)))
+        return np.frombuffer(data, dtype=np.uint8).reshape(height, width).copy()
+
+    values = np.array(raw[pos:].split(), dtype=np.int64)
+    if len(values) < width * height:
+        raise PcdFormatError("PGM(ASCII) 数据不完整（期望 %d 个像素，实际 %d）" % (width * height, len(values)))
+    return np.clip(values[:width * height], 0, 255).astype(np.uint8).reshape(height, width)
+
+
+def pgm_to_grid_rgba(img: np.ndarray, occupied_thresh: float = 0.65,
+                     free_thresh: float = 0.196, negate: bool = False) -> np.ndarray:
+    """ROS map_server 灰度 -> 前端直观的 RGBA 栅格
+
+    - 占用（占用概率 > occupied_thresh）=(25,25,25,255) 深灰
+    - 空闲（占用概率 < free_thresh）=(255,255,255,255) 白
+    - 其余（未知）=透明 (0,0,0,0)
+
+    ROS 换算：negate=0 时 概率 = (255 - v) / 255；negate=1 时 概率 = v / 255。
+    """
+    if img.ndim != 2:
+        raise ValueError("pgm_to_grid_rgba 只接受二维灰度数组")
+    prob = img.astype(np.float32) / 255.0
+    if not negate:
+        prob = 1.0 - prob
+    rgba = np.zeros(img.shape + (4,), dtype=np.uint8)
+    rgba[prob < float(free_thresh)] = (255, 255, 255, 255)
+    rgba[prob > float(occupied_thresh)] = (25, 25, 25, 255)
+    return rgba
+
+
+def png_size(path: str):
+    """读 PNG 头部，返回 (width, height)；不是 PNG 则抛 ValueError"""
+    with open(path, "rb") as f:
+        head = f.read(26)
+    if len(head) < 24 or head[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError("不是有效的 PNG 文件")
+    width = struct.unpack(">I", head[16:20])[0]
+    height = struct.unpack(">I", head[20:24])[0]
+    if width <= 0 or height <= 0:
+        raise ValueError("PNG 宽高必须大于 0")
+    return int(width), int(height)

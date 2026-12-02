@@ -37,5 +37,8 @@ Thumbs.db
 # 日志
 *.log
 
+# 运行时上传的地图文件（点云 / 栅格 / ROS 导出）
+agv_back_fastapi/static/maps/
+
 .agents/
 
