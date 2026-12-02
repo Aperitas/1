@@ -17,7 +17,11 @@ _COLUMN_MIGRATIONS = {
     "waypoints": {"pc_x": "FLOAT", "pc_y": "FLOAT"},
     "paths": {"is_temp": "BOOLEAN DEFAULT 0", "map_type": "VARCHAR DEFAULT 'tianditu'"},
     "cars": {"pc_map_id": "INTEGER", "pc_x": "FLOAT", "pc_y": "FLOAT", "pc_yaw": "FLOAT",
-             "pc_z": "FLOAT", "pc_roll": "FLOAT", "pc_pitch": "FLOAT"},
+             "pc_z": "FLOAT", "pc_roll": "FLOAT", "pc_pitch": "FLOAT",
+             # 3D 模型（GLB）与显示参数
+             "model_url": "VARCHAR", "model_file_path": "VARCHAR", "model_file_size": "INTEGER",
+             "model_file_upload_time": "DATETIME",
+             "model_scale": "FLOAT DEFAULT 1.0", "model_yaw_offset": "FLOAT DEFAULT 0.0"},
     "maps": {
         "map_type": "VARCHAR DEFAULT 'tianditu'",
         "lon_min": "FLOAT", "lat_min": "FLOAT", "lon_max": "FLOAT", "lat_max": "FLOAT",
@@ -44,6 +48,7 @@ _COLUMN_BACKFILL = {
     "sites": {"stop_mode": "'timed'"},
     "paths": {"is_temp": "0", "map_type": "'tianditu'"},
     "maps": {"map_type": "'tianditu'"},
+    "cars": {"model_scale": "1.0", "model_yaw_offset": "0.0"},
 }
 
 

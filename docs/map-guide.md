@@ -1095,4 +1095,104 @@ python3 -m agv_client -c client.json --pull-map 10 --as lab01
 | 车端已跑完 `stop_mapping.sh`，有 `maps/<name>/` | **本节 `import-package`**（坐标系与车端一致） |
 | 想改栅格模式/翻转/重画 | `POST /admin/maps/{id}/grid/regenerate` |
 
+---
+
+## 25. 车辆 3D 模型（GLB）与缩放比例
+
+前端为每辆车准备了一个 glb 模型，后端在 `cars` 表上保存「模型地址 + 显示参数」，前端在地图上按
+`pc_x / pc_y / pc_yaw` 摆放模型即可。
+
+### 25.1 为什么 `model_scale` 放在**车**上，而不是地图上
+
+| 角度 | 说明 |
+|---|---|
+| 语义 | `model_scale` 表达「glb 模型单位 → 地图米制」的换算，**与具体地图无关** |
+| 一致性 | 同一辆车在任何一张米制地图上，视觉大小都应当相同 |
+| 数据模型 | 放地图会变成「N 张图 × M 辆车」的冗余，且"某车上某图的比例"无处安放 |
+| 实际约束 | 一辆车只有一个 3D 模型、一个缩放；换地图不需要换比例 |
+
+> 如果将来某张图的**坐标不是米制**（例如自定义缩放栅格），再给地图加一个「整体比例」字段，
+> 前端用 `car.model_scale × map.pc_scale` 叠加即可 —— 但这不是当前需求。
+
+### 25.2 车辆新增字段
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `model_url` | str | 模型地址：`/static/models/car_3_model.glb` 或外部 URL；`null`=未绑定 |
+| `model_file_path` | str | 磁盘路径（上传后自动填） |
+| `model_file_size` | int | 文件大小（字节） |
+| `model_file_upload_time` | datetime | 上传时间 |
+| `model_scale` | float | **缩放比例**（默认 `1.0` = 模型单位就是米） |
+| `model_yaw_offset` | float | 朝向偏移（度），glb 正面与 `pc_yaw=0` 不重合时校正 |
+
+`GET /api/cars/list`、`GET /api/maps/{id}/cars` 都会返回这些字段。
+
+### 25.3 接口
+
+**上传/替换模型**
+
+```http
+POST /api/cars/{car_id}/model
+Content-Type: multipart/form-data
+
+file=@dog.glb          # 支持 .glb / .gltf / .zip（gltf+贴图打包），≤50MB
+```
+
+返回：
+
+```json
+{
+  "car_id": 3,
+  "model_url": "/static/models/car_3_model.glb",
+  "model_file_size": 204800,
+  "model_file_type": "glb",
+  "model_scale": 1.0,
+  "model_yaw_offset": 0.0,
+  "upload_time": "2026-12-02T22:47:00"
+}
+```
+
+- 同名覆盖；换后缀（glb → gltf）会删除旧文件；
+- 文件落在 `static/models/car_{id}_model.{ext}`，通过 `/static/models/...` 直接访问。
+
+**删除模型**
+
+```http
+DELETE /api/cars/{car_id}/model      # 清空字段 + 删除文件
+```
+
+**调整缩放 / 朝向 / 直接指定外部 URL**
+
+```http
+PUT /api/cars/{car_id}/update
+Content-Type: application/json
+
+{ "model_scale": 0.8, "model_yaw_offset": 90 }
+```
+
+- `model_scale` 必须 > 0，否则返回 400；
+- `model_url` 也可以在这里直接传（清空传 `null`），适合「模型已挂在 CDN 上」的情况。
+
+### 25.4 前端渲染建议
+
+```js
+// 车列表 -> 地图上摆放模型
+const car = cars.find(c => c.car_id === id);
+if (car.model_url) {
+  loadGLB(car.model_url).then(model => {
+    model.position.set(car.pc_x, 0, -car.pc_y);          // 注意地图 y 轴方向
+    model.rotation.y = -THREE.MathUtils.degToRad(car.pc_yaw + (car.model_yaw_offset || 0));
+    model.scale.setScalar(car.model_scale ?? 1.0);
+    scene.add(model);
+  });
+}
+```
+
+3 个容易踩的点：
+
+1. **缩放**只有一个来源：`car.model_scale`（不要在地图配置里再乘一次）；
+2. **朝向**：`pc_yaw` 是「+x 轴为 0、逆时针为正」，glb 的正面多数是 `-z` 或 `+x`，用 `model_yaw_offset` 一次性校正；
+3. **位置**：`pc_x/pc_y` 是点云米制坐标，与地图栅格用 `grid_origin/resolution` 换算出来的位置一致。
+
+
 

@@ -59,6 +59,14 @@ class Cars(SQLModel, table=True):
     video_streams: Optional[str] = Field(default="{}", description="多角度视频流地址JSON字符串，如 {'front':'rtsp://...'}")
     last_heartbeat: Optional[datetime] = Field(default=None, description="最后一次上报心跳时间")
 
+    # ===== 3D 模型（GLB）与显示参数（前端在地图上渲染车辆模型用） =====
+    model_url: Optional[str] = Field(default=None, description="3D 模型访问地址（/static/models/xxx.glb，也可填外部 URL）")
+    model_file_path: Optional[str] = Field(default=None, description="模型文件磁盘路径（上传后自动填充）")
+    model_file_size: Optional[int] = Field(default=None, description="模型文件大小（字节）")
+    model_file_upload_time: Optional[datetime] = Field(default=None, description="模型上传时间")
+    model_scale: Optional[float] = Field(default=1.0, description="模型显示缩放比例（模型单位 → 地图米制；1.0=模型本身即为米）")
+    model_yaw_offset: Optional[float] = Field(default=0.0, description="模型朝向偏移（度）：glb 正面与 pc_yaw=0 不重合时用来校正")
+
     control_mode: Optional[str] = Field(default="AUTO", description="控制模式: MANUAL / AUTO / TRACKING")
     tracking_path_id: Optional[int] = Field(default=None, description="寻迹模式下正在寻迹的路线ID")
 

@@ -107,6 +107,7 @@ MAP_IMPORT = MAP_ONE_SHOT
 CAR_POSE = section("## 20.")
 CAR_MANIFEST = section("## 23.")
 MAP_ROS = section("## 21.")
+CAR_MODEL = section("## 25.")
 GRID_FLIP = section("### 5.4")
 SELF_TEST = section("## 22.")
 
@@ -127,7 +128,7 @@ OPENAPI_TAGS = [
     {"name": "路径点管理", "description": "路线的几何节点；坐标可传经纬度或**点云坐标**。"},
     {"name": "车端上报", "description": "车端定时上报经纬度/电量/速度/视频流，以及**局部点云位姿** pc_x/pc_y/pc_yaw。"},
     {"name": "用户管理", "description": "账户 CRUD、角色、地图可见范围。"},
-    {"name": "小车管理", "description": "车辆 CRUD、视频流、指令下发、路线坐标下发。"},
+    {"name": "小车管理", "description": "车辆 CRUD、视频流、3D 模型（GLB）与显示缩放、指令下发、路线坐标下发。"},
     {"name": "认证登录", "description": "登录/登出/注册/邮箱验证码。"},
     {"name": "公共接口", "description": "健康检查等公共接口。"},
     {"name": "个人中心", "description": "登录者自己的资料、密码、头像。"},

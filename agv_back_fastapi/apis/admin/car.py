@@ -1,9 +1,12 @@
 import datetime
 import json
 import os
+import re
+import shutil
 from typing import Optional, List, Dict
 from schemas.car_command import CarCommandIn, ControlModeIn, CarMapSetIn
-from fastapi import APIRouter, Depends, Query, Body, Path as ApiPath
+from fastapi import APIRouter, Depends, Query, Body, File, UploadFile, Path as ApiPath
+from fastapi.concurrency import run_in_threadpool
 from sqlmodel import Session, select, delete
 
 from core.logger import logger
@@ -20,7 +23,7 @@ from apis.views import car_payload
 from utils.coords import get_transform
 from utils.video_streams import dump_streams, parse_streams
 from utils.patch import blank_to_none, clean_update
-from apis.api_docs import CAR_MANIFEST, CAR_POINTS
+from apis.api_docs import CAR_MANIFEST, CAR_POINTS, CAR_MODEL
 from utils.resp_code import resp_200, resp_500, resp_400
 from apis.websocket.process import manager
 from pydantic import BaseModel, Field, validator
@@ -29,6 +32,16 @@ car_api = APIRouter(prefix='/cars')
 
 # 静态地图目录（manifest 里拼 ROS 地图路径用，与 maps.py 保持一致）
 MAP_UPLOAD_DIR = os.path.join("static", "maps")
+
+# ===== 3D 模型（GLB）=====
+MODEL_DIR = os.path.join("static", "models")
+ALLOWED_MODEL_SUFFIX = {".glb", ".gltf", ".zip"}   # zip = gltf + 贴图打包
+MAX_MODEL_SIZE = 50 * 1024 * 1024                  # 50MB
+
+
+def _model_file_url(path):
+    """磁盘路径 -> /static 访问地址"""
+    return f"/static/models/{os.path.basename(path)}" if path else None
 
 
 # ===== 车辆-地图关联辅助函数 =====
@@ -116,6 +129,16 @@ class CarCreateIn(BaseModel):
         default=None,
         description='视频流字典，如 {"front": "http://39.108.77.178:6010/front"}；不传则为空',
     )
+    model_url: Optional[str] = Field(
+        default=None,
+        description="3D 模型地址（可直接填已有 URL，如 https://.../dog.glb；也可先建车再用上传接口写入 /static/models/...）",
+    )
+    model_scale: Optional[float] = Field(
+        default=1.0, description="模型显示缩放比例（模型单位 → 地图米制；1.0=模型本身就是米）",
+    )
+    model_yaw_offset: Optional[float] = Field(
+        default=0.0, description="模型朝向偏移（度）：glb 正面与 pc_yaw=0 不重合时用来校正",
+    )
 
 @car_api.post("/create", summary="新增小车")
 async def create_car(
@@ -154,7 +177,11 @@ async def create_car(
             speed=0.0,
             battery=100.0,
             video_streams=dump_streams(data.video_streams),
-            control_mode="AUTO"         # 默认自动模式
+            control_mode="AUTO",        # 默认自动模式
+            # 3D 模型（可先填外部 URL，也可之后用上传接口替换成 /static/models/...）
+            model_url=data.model_url,
+            model_scale=data.model_scale if data.model_scale is not None else 1.0,
+            model_yaw_offset=data.model_yaw_offset if data.model_yaw_offset is not None else 0.0,
         )
         session.add(new_car)
         session.commit()
@@ -194,8 +221,18 @@ class CarUpdateIn(BaseModel):
         default=None,
         description="视频流字典（传了就整体覆盖，传 {} 表示清空）",
     )
+    model_url: Optional[str] = Field(
+        default=None,
+        description="3D 模型地址：传 null 表示清空；传 /static/models/... 或外部 URL 表示替换",
+    )
+    model_scale: Optional[float] = Field(
+        default=None, description="模型显示缩放比例（模型单位 → 地图米制）；传 0 或负数会被拒绝",
+    )
+    model_yaw_offset: Optional[float] = Field(
+        default=None, description="模型朝向偏移（度）",
+    )
 
-    @validator("weight", "lon", "lat", "yaw", "status", pre=True)
+    @validator("weight", "lon", "lat", "yaw", "status", "model_scale", "model_yaw_offset", pre=True)
     def _blank_to_none(cls, value):
         return blank_to_none(value)
 
@@ -219,7 +256,10 @@ async def update_car(
         
     try:
         # 遍历传入的字段并更新；map_ids 不是 Cars 的列，单独处理
-        update_data = clean_update(data, allow_null={"description"})
+        update_data = clean_update(data, allow_null={"description", "model_url"})
+        if "model_scale" in update_data and update_data["model_scale"] is not None:
+            if float(update_data["model_scale"]) <= 0:
+                return resp_400(msg="model_scale 必须大于 0（1.0 表示模型本身即为米）")
         new_map_ids = update_data.pop("map_ids", None)
         new_streams = update_data.pop("video_streams", None)
         if new_streams:
@@ -259,6 +299,137 @@ async def update_car(
         session.rollback()
         logger.error(f"修改小车信息失败: {e}")
         return resp_500(msg=f"修改失败: {str(e)}")
+
+@car_api.post("/{car_id}/model", summary="上传/替换小车的 3D 模型（GLB）", description=CAR_MODEL)
+async def upload_car_model(
+    car_id: int = ApiPath(..., description="车辆ID"),
+    file: UploadFile = File(..., description="模型文件：.glb / .gltf / .zip（gltf+贴图打包），≤50MB"),
+    session: Session = Depends(get_session),
+    user: Users = Depends(get_current_user)
+):
+    """上传车辆 3D 模型（glTF 二进制 `.glb` 推荐，前端可直接用 three.js / cesium 加载）。
+
+    上传后自动完成：
+
+    - 文件存到 `static/models/car_{id}_model{suffix}`（同名覆盖，换后缀会删旧文件）；
+    - 回填 `model_url`（`/static/models/...`）、`model_file_size`、`model_file_upload_time`；
+    - 返回可直接加载的 `model_url` 与当前的 `model_scale` / `model_yaw_offset`。
+
+    ⚠️ **缩放比例不属于地图，属于车辆**：`model_scale` 表达「模型单位 → 地图米制」的换算，
+    与地图无关（同一辆车在任何图上视觉大小应一致）。用 `PUT /api/cars/{car_id}/update`
+    传 `model_scale` / `model_yaw_offset` 调整即可。
+    """
+    if not user.isAdmin:
+        return resp_400(msg="权限不足，仅管理员可操作")
+    car = session.get(Cars, car_id)
+    if not car:
+        return resp_400(msg="小车不存在")
+
+    suffix = os.path.splitext(file.filename or "")[1].lower()
+    if suffix not in ALLOWED_MODEL_SUFFIX:
+        readable = " / ".join(sorted(s.lstrip(".") for s in ALLOWED_MODEL_SUFFIX))
+        return resp_400(msg=f"模型仅支持：{readable}")
+
+    os.makedirs(MODEL_DIR, exist_ok=True)
+    filename = "car_%d_model%s" % (car_id, suffix)
+    dest = os.path.join(MODEL_DIR, filename)
+    tmp = dest + ".part"
+
+    def _save():
+        with open(tmp, "wb") as buffer:
+            shutil.copyfileobj(file.file, buffer)
+
+    try:
+        await run_in_threadpool(_save)
+    except Exception as e:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
+        logger.error(f"保存车辆 {car_id} 模型失败: {e}")
+        return resp_500(msg=f"文件保存失败：{str(e)}")
+
+    if not os.path.exists(tmp) or os.path.getsize(tmp) == 0:
+        try:
+            os.remove(tmp)
+        except Exception:
+            pass
+        return resp_400(msg="上传的文件为空")
+
+    size = os.path.getsize(tmp)
+    if size > MAX_MODEL_SIZE:
+        try:
+            os.remove(tmp)
+        except Exception:
+            pass
+        return resp_400(msg="模型文件超过 %dMB 上限（当前 %.1fMB）"
+                            % (MAX_MODEL_SIZE // 1024 // 1024, size / 1024.0 / 1024.0))
+
+    old_path = car.model_file_path
+    os.replace(tmp, dest)
+    if old_path and os.path.abspath(old_path) != os.path.abspath(dest) and os.path.exists(old_path):
+        try:
+            os.remove(old_path)
+        except Exception as e:
+            logger.warning(f"清理车辆 {car_id} 旧模型失败: {e}")
+
+    now = datetime.datetime.now()
+    car.model_file_path = dest
+    car.model_file_size = size
+    car.model_file_upload_time = now
+    car.model_url = _model_file_url(dest)
+    if car.model_scale is None:
+        car.model_scale = 1.0
+    if car.model_yaw_offset is None:
+        car.model_yaw_offset = 0.0
+    session.add(car)
+    session.commit()
+    session.refresh(car)
+
+    logger.info(f"管理员 {user.name} 上传了车辆 {car_id} 的 3D 模型: {dest} ({size} 字节)")
+    return resp_200(msg="模型上传成功", data={
+        "car_id": car.id,
+        "model_url": car.model_url,
+        "model_file_size": size,
+        "model_file_type": suffix.lstrip("."),
+        "model_scale": car.model_scale,
+        "model_yaw_offset": car.model_yaw_offset,
+        "upload_time": now.isoformat(timespec="seconds"),
+    })
+
+
+@car_api.delete("/{car_id}/model", summary="删除小车的 3D 模型")
+async def delete_car_model(
+    car_id: int = ApiPath(..., description="车辆ID"),
+    session: Session = Depends(get_session),
+    user: Users = Depends(get_current_user)
+):
+    """解绑车辆 3D 模型：清空 `model_url` 等字段，并删除 `static/models/` 下的文件。"""
+    if not user.isAdmin:
+        return resp_400(msg="权限不足，仅管理员可操作")
+    car = session.get(Cars, car_id)
+    if not car:
+        return resp_400(msg="小车不存在")
+
+    old_path = car.model_file_path
+    car.model_url = None
+    car.model_file_path = None
+    car.model_file_size = None
+    car.model_file_upload_time = None
+    session.add(car)
+    session.commit()
+    session.refresh(car)
+
+    if old_path and os.path.exists(old_path):
+        try:
+            os.remove(old_path)
+        except Exception as e:
+            logger.warning(f"删除车辆 {car_id} 模型文件失败: {e}")
+
+    logger.info(f"管理员 {user.name} 删除了车辆 {car_id} 的 3D 模型")
+    return resp_200(msg="模型已删除", data={"car_id": car.id, "model_url": None})
+
 
 @car_api.get("/{car_id}/manifest", summary="车端同步清单（绑定地图的文件地址 + 可用路线）", description=CAR_MANIFEST)
 async def get_car_manifest(

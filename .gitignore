@@ -37,8 +37,9 @@ Thumbs.db
 # 日志
 *.log
 
-# 运行时上传的地图文件（点云 / 栅格 / ROS 导出）
+# 运行时上传的地图文件（点云 / 栅格 / ROS 导出）与车辆 3D 模型
 agv_back_fastapi/static/maps/
+agv_back_fastapi/static/models/
 
 .agents/
 
