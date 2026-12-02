@@ -59,5 +59,6 @@ async def shutdown():
 
 if __name__ == '__main__' :
     # uvicorn.run(app='main:app', host="127.0.0.1", port=8000)
-    uvicorn.run(app='main:app',host="0.0.0.0",port=8001,debug=True,reload=True)
+    # access_log=False：车端每 0.5s 一次上报，访问日志会打爆 journal（业务日志仍在）
+    uvicorn.run(app='main:app',host="0.0.0.0",port=8001,debug=True,reload=True,access_log=False)
 

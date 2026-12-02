@@ -16,9 +16,15 @@ from utils import resp_500
 def register_middleware(app: FastAPI):
     """ 请求拦截与响应拦截 -- https://fastapi.tiangolo.com/tutorial/middleware/ """
 
+    # 高频轮询接口不刷 INFO：车端每 0.5s 一次 /report/car_status，INFO 会打爆日志
+    quiet_paths = ("/report/car_status",)
+
     @app.middleware("http")
     async def intercept(request: Request, call_next):
-        logger.info(f"访问记录:IP:{request.client.host}-method:{request.method}-url:{request.url}")
+        path = request.url.path
+        client_host = getattr(request.client, "host", "-")
+        record = logger.debug if (path in quiet_paths or path.startswith("/static/")) else logger.info
+        record(f"访问记录:IP:{client_host}-method:{request.method}-url:{request.url}")
         try:
             #request.state.rosnode = app.state.rosnode
             return await call_next(request)  # 返回请求(跳过token)
