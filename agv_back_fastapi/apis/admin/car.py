@@ -490,6 +490,13 @@ async def get_car_manifest(
         pc_info = _file_info(map_obj.pointcloud_file_path) or {}
         pc_info.update({"type": map_obj.pointcloud_file_type, "points": map_obj.pointcloud_point_count})
 
+        preview_info = _file_info(map_obj.preview_file_path) or {}
+        preview_info.update({
+            "points": map_obj.preview_point_count,
+            "leaf_size": map_obj.preview_leaf_size,
+            "z_range": map_obj.preview_z_range,
+        })
+
         ros_map = None
         ros_yaml = os.path.join(MAP_UPLOAD_DIR, "map_%d_ros.yaml" % map_id)
         ros_pgm = os.path.join(MAP_UPLOAD_DIR, "map_%d_ros.pgm" % map_id)
@@ -513,6 +520,7 @@ async def get_car_manifest(
             "bounds": bounds,
             "grid": grid_info,
             "pointcloud": pc_info,
+            "preview": preview_info or None,
             "ros_map": ros_map,
             "transform": get_transform(map_obj),
         })

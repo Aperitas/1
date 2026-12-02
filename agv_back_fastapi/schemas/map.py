@@ -105,6 +105,10 @@ class MapOut(SQLModel):
     lon_max: Optional[float] = Field(default=None, description="区域右边界经度（东 = 右下角经度）")
     lat_max: Optional[float] = Field(default=None, description="区域上边界纬度（北 = 左上角纬度）")
     bounds: Optional[Dict[str, Any]] = Field(default=None, description="区域角点：{left_top:{lon,lat}, right_bottom:{lon,lat}}")
+    origin: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description="点云原点（建图起点/摄像机原点）在地图上的位置：{x:0,y:0,px,py,lon?,lat?}",
+    )
     fallback_map_id: Optional[int] = Field(default=None, description="兜底地图ID（必须是 local 类型）")
 
     # ===== 点云文件 =====
@@ -137,6 +141,14 @@ class MapOut(SQLModel):
     grid_height: Optional[int] = Field(default=None, description="栅格高度（像素）")
     grid_flip_x: bool = Field(default=False, description="栅格是否左右镜像（图像第 0 列 = max_x）")
     grid_flip_y: bool = Field(default=False, description="栅格是否上下镜像（图像第 0 行 = min_y）")
+
+    # ===== 预览点云（前端 3D 渲染用，点数远小于原始） =====
+    preview_file_path: Optional[str] = Field(default=None, description="预览点云磁盘路径")
+    preview_file_size: Optional[int] = Field(default=None, description="预览点云大小（字节）")
+    preview_point_count: Optional[int] = Field(default=None, description="预览点云点数")
+    preview_leaf_size: Optional[float] = Field(default=None, description="生成预览时的体素边长（米）")
+    preview_z_range: Optional[str] = Field(default=None, description="生成预览时的高度范围 JSON [zmin, zmax]")
+    preview_file_url: Optional[str] = Field(default=None, description="预览点云访问地址（前端 3D 渲染用）")
 
     # ===== 关联统计（列表/详情接口附带） =====
     car_ids: Optional[List[int]] = Field(default=None, description="关联车辆ID列表")

@@ -159,6 +159,62 @@ def voxel_downsample(xyz: np.ndarray, leaf_size: float = 0.05) -> np.ndarray:
     centers = sums / counts[:, None]
     return centers.astype(np.float32)
 
+
+def make_preview(xyz: np.ndarray, clip=None, leaf_size: float = 0.25,
+                 z_low: float = -0.3, z_high: float = 2.5,
+                 floor_percentile: float = 5.0):
+    """生成「前端展示用」低模点云：栅格范围裁剪 → 高度过滤 → 体素降采样
+
+    参数：
+    - clip：(min_x, max_x, min_y, max_y)，None=不裁剪（用车端栅格范围去掉远处离群点）
+    - leaf_size：体素边长（米）；<=0 表示只裁剪不降采样
+    - z_low / z_high：相对地面（z 的 floor_percentile 分位）的高度范围，
+      用于去掉天花板与地下噪点
+
+    返回 (points, meta)，meta 含 before/after 点数、floor_z、实际 z 范围等。
+    """
+    pts = xyz[np.isfinite(xyz).all(axis=1)]
+    before_points = int(len(pts))
+    if before_points == 0:
+        raise ValueError("点云为空")
+
+    floor_z = float(np.percentile(pts[:, 2], float(floor_percentile)))
+    meta = {
+        "before_points": before_points,
+        "floor_z": round(floor_z, 4),
+        "clip": [round(float(v), 4) for v in clip] if clip else None,
+        "leaf_size": float(leaf_size or 0.0),
+        "clip_points": before_points,
+        "z_low": None,
+        "z_high": None,
+    }
+
+    if clip:
+        min_x, max_x, min_y, max_y = [float(v) for v in clip]
+        mask = ((pts[:, 0] >= min_x) & (pts[:, 0] <= max_x)
+                & (pts[:, 1] >= min_y) & (pts[:, 1] <= max_y))
+        pts = pts[mask]
+        meta["clip_points"] = int(len(pts))
+        if len(pts) == 0:
+            raise ValueError("按栅格范围裁剪后点云为空（检查 grid_origin / 宽高 / 分辨率）")
+
+    z_min = floor_z + float(z_low)
+    z_max = floor_z + float(z_high)
+    band = (pts[:, 2] >= z_min) & (pts[:, 2] <= z_max)
+    pts = pts[band]
+    meta["z_low"] = round(z_min, 4)
+    meta["z_high"] = round(z_max, 4)
+    meta["band_points"] = int(len(pts))
+    if len(pts) == 0:
+        raise ValueError("高度裁剪后点云为空（z_low / z_high 范围太窄）")
+
+    if leaf_size and leaf_size > 0:
+        pts = voxel_downsample(pts, leaf_size)
+
+    meta["after_points"] = int(len(pts))
+    return pts, meta
+
+
 def _png_chunk(tag: bytes, data: bytes) -> bytes:
     return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
 

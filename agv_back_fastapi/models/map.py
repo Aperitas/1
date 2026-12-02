@@ -73,6 +73,12 @@ class Map(SQLModel, table=True):
     # ===== 栅格镜像（生成时就翻转，并体现在「像素->点云」变换里，坐标换算自动跟着变） =====
     grid_flip_x: bool = Field(default=False, description="栅格是否左右镜像（翻转后图像第 0 列 = max_x）")
     grid_flip_y: bool = Field(default=False, description="栅格是否上下镜像（翻转后图像第 0 行 = min_y）")
+    # ===== 前端展示用「预览点云」：栅格范围裁剪 + 高度过滤 + 体素降采样 =====
+    preview_file_path: Optional[str] = Field(default=None, description="预览点云存储路径（前端 3D 渲染用，点数远小于原始）")
+    preview_file_size: Optional[int] = Field(default=None, description="预览点云大小（字节）")
+    preview_point_count: Optional[int] = Field(default=None, description="预览点云点数")
+    preview_leaf_size: Optional[float] = Field(default=None, description="生成预览时的体素边长（米）")
+    preview_z_range: Optional[str] = Field(default=None, description="生成预览时的高度范围 JSON [zmin, zmax]（点云绝对坐标）")
     # ===== 以下为历史字段（早期单文件版本），保留但不再读写 =====
     file_path: Optional[str] = Field(default=None, description="历史字段：早期地图文件路径")
     file_type: Optional[str] = Field(default=None, description="历史字段：早期地图文件类型")

@@ -84,6 +84,7 @@
 | PUT | `/admin/maps/{id}` | 修改（只传要改的字段） | 管理员 |
 | POST | `/admin/maps/upload` | 上传点云 / 栅格文件 | 管理员 |
 | POST | `/admin/maps/import-package` | 导入车端地图包（PCD+PGM+YAML 一次传，坐标系不变，见 §24） | 管理员 |
+| POST | `/admin/maps/{id}/preview/regenerate` | 重新生成前端预览点云（不重传，见 §24.6） | 管理员 |
 | DELETE | `/admin/maps/{id}/files/{kind}` | 删除某一类文件（`pointcloud` / `grid`） | 管理员 |
 | DELETE | `/admin/maps/{id}` | 删除地图（有站点/路径点/普通路线时拒绝） | 管理员 |
 | GET | `/admin/maps/{id}/cars` | 地图上的车 | 登录用户 |
@@ -1094,6 +1095,85 @@ python3 -m agv_client -c client.json --pull-map 10 --as lab01
 | 手上只有 `FAST_LIO/PCD/scans.pcd` | §19 `upload-pointcloud` |
 | 车端已跑完 `stop_mapping.sh`，有 `maps/<name>/` | **本节 `import-package`**（坐标系与车端一致） |
 | 想改栅格模式/翻转/重画 | `POST /admin/maps/{id}/grid/regenerate` |
+
+### 24.6 预览点云（前端 3D 渲染用）
+
+**问题**：车端 `<name>_cloud.pcd` 是 0.10m 体素，实测 `hall1` 有 **452,544 点 / 6.9MB**，
+浏览器直接渲染会卡；而且点云里还混着**天花板（z 到 16m）**和**走廊/玻璃反射的远处离群点**
+（xy 到 113×135m，但栅格只有 25×108m）。
+
+**处理**：后端在地图记录里额外维护一份「预览点云」，生成规则固定三步：
+
+```
+1) 栅格范围裁剪   去掉地图外的离群点
+2) 高度过滤       z ∈ [floor-0.3, floor+2.5]   （floor = z 的 5% 分位）
+3) 体素降采样     默认 0.25m
+```
+
+**实测效果**（hall1）：
+
+| 产物 | 点数 | 大小 | 用途 |
+|---|---|---|---|
+| `pointcloud_file_url` | 452,544 | 6.91 MB | 定位 / 导出 ROS 地图 / 重处理，**前端不要直接渲染** |
+| **`preview_file_url`** | **32,021** | **0.38 MB** | **前端 3D 渲染** |
+| `grid_file_url` | 108 万 px | 37 KB | 前端 2D 叠加 |
+
+降幅：**点数 -93%，体积 -93%**。
+
+#### 上传时生成
+
+`POST /admin/maps/import-package`（以及 `upload-pointcloud` / `pointcloud/process`）新增 4 个参数：
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `preview_leaf_size` | `0.25` | 预览体素（米）；**0 = 不生成** |
+| `preview_z_low` | `-0.3` | 相对地面的高度下限 |
+| `preview_z_high` | `2.5` | 相对地面的高度上限 |
+| `preview_clip_to_grid` | `true` | 是否按栅格范围裁剪 |
+
+返回 `data.preview_file_url` 与 `stats.preview`（含 `before_points / clip_points / band_points / after_points / floor_z / z_low / z_high / file_size`）。
+
+#### 老地图补生成（不用重传）
+
+```http
+POST /admin/maps/{id}/preview/regenerate?leaf_size=0.25
+```
+
+- 用**已上传的原始点云**重新生成，`pointcloud_file_path` 与栅格都不动；
+- 前端还嫌重就换粗：`leaf_size=0.35`（约 1.8 万点）/ `0.5`（约 0.8 万点）；
+- `leaf_size=0` = 删除预览（字段清空、文件删除）。
+
+#### 前端用法
+
+```diff
+- const pcd = await loadPCD(map.pointcloud_file_url);   // 45 万点，卡
++ const pcd = await loadPCD(map.preview_file_url || map.pointcloud_file_url);  // 3.2 万点
+```
+
+2D 场景继续用 `grid_file_url`；`pointcloud_file_url` 只在「下载原始点云/离线分析」时用。
+
+### 24.7 地图输出里的 `origin`（点云原点 / 摄像机原点）
+
+地图详情、列表（`GET /admin/maps/`、`/admin/maps/{id}`、`GET /api/maps/{id}/cars` 等）都会带：
+
+```json
+"origin": {
+  "x": 0.0, "y": 0.0,
+  "px": 133.69, "py": 2110.1,
+  "lon": 113.96867487, "lat": 22.60403617
+}
+```
+
+| 字段 | 含义 |
+|---|---|
+| `x` / `y` | 恒为 `0, 0` —— 点云坐标系原点就是**建图起点 = 摄像机原点** |
+| `px` / `py` | 该原点落在栅格图上的像素位置（前端画十字/坐标轴直接用） |
+| `lon` / `lat` | 按 bounds 铺满换算的经纬度（地图没填 bounds 时这两个键不存在） |
+
+> 前端在 3D 场景里可以用它画一个「原点 gizmo」；2D 叠图时用 `px/py`。
+> 车端面板「查看栅格」也会自动在这个位置画红十字符号。
+
+
 
 ---
 

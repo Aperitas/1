@@ -20,13 +20,13 @@ from apis.api_docs import (
 from utils.resp_code import resp_200, resp_400, resp_500
 from utils.patch import clean_update
 from utils.pcd import (
-    PcdFormatError, build_grid, build_grid_in_frame, pgm_to_grid_rgba, png_size,
+    PcdFormatError, build_grid, build_grid_in_frame, make_preview, pgm_to_grid_rgba, png_size,
     read_pcd_xyz, read_pgm, voxel_downsample, write_pcd_binary, write_pgm, write_png,
 )
 from utils.coords import (
     convert as convert_coords, corners_lonlat, corners_pc, get_transform,
     get_affine, get_ros_frame, has_bounds as map_has_bounds, has_grid as map_has_grid,
-    px_to_pc, transform_check,
+    pc_to_lonlat, pc_to_px, px_to_pc, transform_check,
 )
 from core.security import get_current_user, get_current_admin
 from models.user import Users
@@ -175,14 +175,90 @@ def _bounds_payload(map_obj: Map) -> Optional[dict]:
     }
 
 
+def _origin_payload(map_obj: Map) -> Optional[dict]:
+    """点云坐标系原点（建图起点 / 摄像机原点）在地图上的位置。
+
+    点云坐标恒为 (0, 0)；返回它对应的栅格像素与经纬度，前端直接拿来画标记。
+    """
+    if not map_has_grid(map_obj):
+        return None
+    try:
+        px, py = pc_to_px(map_obj, 0.0, 0.0)
+    except Exception:
+        return None
+    result = {"x": 0.0, "y": 0.0, "px": round(px, 2), "py": round(py, 2)}
+    if map_has_bounds(map_obj):
+        try:
+            lon, lat = pc_to_lonlat(map_obj, 0.0, 0.0)
+            result["lon"] = round(lon, 8)
+            result["lat"] = round(lat, 8)
+        except Exception:
+            pass
+    return result
+
+
 def _map_payload(map_obj: Map) -> dict:
-    """地图标准输出：含点云/栅格两个文件地址与 bounds 角点"""
+    """地图标准输出：含点云/栅格/预览点云三个文件地址、bounds 角点与原点位置"""
     data = map_obj.dict()
     data["pointcloud_file_url"] = _file_url(map_obj.pointcloud_file_path)
     data["grid_file_url"] = _file_url(map_obj.grid_file_path)
+    data["preview_file_url"] = _file_url(map_obj.preview_file_path)
     data["file_url"] = data["pointcloud_file_url"] or data["grid_file_url"]
     data["bounds"] = _bounds_payload(map_obj)
+    data["origin"] = _origin_payload(map_obj)
     return data
+
+
+def _preview_clip(map_obj: Map):
+    """用栅格帧推导预览裁剪范围 (min_x, max_x, min_y, max_y)；信息不全返回 None"""
+    if None in (map_obj.grid_origin_x, map_obj.grid_origin_y, map_obj.grid_width,
+                map_obj.grid_height, map_obj.grid_resolution):
+        return None
+    res = float(map_obj.grid_resolution)
+    width = float(map_obj.grid_width)
+    height = float(map_obj.grid_height)
+    min_x = float(map_obj.grid_origin_x)
+    top_y = float(map_obj.grid_origin_y)
+    return (min_x, min_x + width * res, top_y - height * res, top_y)
+
+
+def _generate_preview(map_obj: Map, pts, leaf_size: float, z_low: float, z_high: float,
+                      clip_to_grid: bool) -> dict:
+    """生成前端展示用的低模点云并回填字段。
+
+    - `leaf_size <= 0`：不生成，同时清空原有预览字段；
+    - 生成失败（例如裁剪后为空）只记录 warning，不影响地图本身。
+
+    返回 meta（成功）/ {"error": ...}（失败）/ {"skipped": True}（未生成）。
+    """
+    if not leaf_size or leaf_size <= 0:
+        map_obj.preview_file_path = None
+        map_obj.preview_file_size = None
+        map_obj.preview_point_count = None
+        map_obj.preview_leaf_size = None
+        map_obj.preview_z_range = None
+        return {"skipped": True}
+
+    clip = _preview_clip(map_obj) if clip_to_grid else None
+    try:
+        preview_pts, meta = make_preview(pts, clip=clip, leaf_size=leaf_size,
+                                         z_low=z_low, z_high=z_high)
+    except ValueError as exc:
+        logger.warning("地图 %s 生成预览点云失败：%s", map_obj.id, exc)
+        return {"error": str(exc)}
+
+    base = os.path.splitext(map_obj.pointcloud_file_path)[0]
+    path = "%s_preview.pcd" % base
+    write_pcd_binary(path, preview_pts)
+
+    map_obj.preview_file_path = path
+    map_obj.preview_file_size = os.path.getsize(path)
+    map_obj.preview_point_count = int(len(preview_pts))
+    map_obj.preview_leaf_size = float(leaf_size)
+    map_obj.preview_z_range = json.dumps([meta["z_low"], meta["z_high"]])
+    meta["file_url"] = _file_url(path)
+    meta["file_size"] = map_obj.preview_file_size
+    return meta
 
 
 def _validate_map_object(map_obj: Map, session: Session) -> Optional[str]:
@@ -347,6 +423,10 @@ async def process_pointcloud(
         replace: bool = Query(False, description="是否用降采样结果覆盖原点云文件"),
         keep_original: bool = Query(False, description="是否保留原始大点云；默认 false=只留降采样结果（省磁盘）"),
         generate_grid: bool = Query(True, description="是否同时生成/覆盖栅格图"),
+        preview_leaf_size: float = Query(0.25, description="前端预览点云体素（米）；0=不生成"),
+        preview_z_low: float = Query(-0.3, description="预览高度下限（相对地面，米）"),
+        preview_z_high: float = Query(2.5, description="预览高度上限（相对地面，米）"),
+        preview_clip_to_grid: bool = Query(True, description="预览是否按栅格范围裁剪"),
         session: Session = Depends(get_session),
         user: Users = Depends(get_current_user)
 ):
@@ -438,6 +518,10 @@ async def process_pointcloud(
             except Exception as exc:
                 logger.warning("删除原始点云失败 %s: %s" % (src, exc))
 
+        # 前端展示用低模点云（失败不影响主流程）
+        preview_meta = _generate_preview(map_obj, pts, preview_leaf_size,
+                                         preview_z_low, preview_z_high, preview_clip_to_grid)
+
         session.add(map_obj)
         session.commit()
         session.refresh(map_obj)
@@ -456,6 +540,7 @@ async def process_pointcloud(
                 "min_z": map_obj.pc_min_z, "max_z": map_obj.pc_max_z,
             },
             "grid": grid_data,
+            "preview": preview_meta,
             "elapsed_ms": int((time.time() - started) * 1000),
         })
     except PcdFormatError as e:
@@ -644,6 +729,10 @@ async def create_map_from_pointcloud(
         flip_x: bool = Form(False, description="栅格是否左右镜像（前端看到图左右反了就打开）"),
         flip_y: bool = Form(False, description="栅格是否上下镜像（前端看到图上下反了就打开）"),
         keep_original: bool = Form(False, description="是否保留原始大点云；默认 false=只留降采样结果"),
+        preview_leaf_size: float = Form(0.25, description="前端预览点云体素（米）；0=不生成"),
+        preview_z_low: float = Form(-0.3, description="预览高度下限（相对地面，米）"),
+        preview_z_high: float = Form(2.5, description="预览高度上限（相对地面，米）"),
+        preview_clip_to_grid: bool = Form(True, description="预览是否按栅格范围裁剪"),
         session: Session = Depends(get_session),
         user: Users = Depends(get_current_user)
 ):
@@ -758,6 +847,11 @@ async def create_map_from_pointcloud(
         map_obj.grid_height = meta["height"]
         map_obj.grid_flip_x = bool(flip_x)
         map_obj.grid_flip_y = bool(flip_y)
+
+        # 前端展示用低模点云（失败不影响建图）
+        preview_meta = _generate_preview(map_obj, pts, preview_leaf_size,
+                                         preview_z_low, preview_z_high, preview_clip_to_grid)
+
         session.add(map_obj)
         session.commit()
         session.refresh(map_obj)
@@ -774,6 +868,7 @@ async def create_map_from_pointcloud(
             "grid_origin_x": meta["origin_x"],
             "grid_origin_y": meta["origin_y"],
             "z_floor": meta["z_floor"],
+            "preview": preview_meta,
             "elapsed_ms": int((time.time() - started) * 1000),
             "original_kept": bool(keep_original),
         }
@@ -828,6 +923,14 @@ async def import_map_package(
         grid_mode: str = Form("occupancy", description="没有栅格图时自动生成的模式：occupancy / height"),
         z_low: float = Form(0.15, description="自动生成栅格时的障碍下限（相对地面，米）"),
         z_high: float = Form(1.8, description="自动生成栅格时的障碍上限（相对地面，米）"),
+        preview_leaf_size: float = Form(
+            0.25, description="前端展示用「预览点云」的体素边长（米）；0=不生成"),
+        preview_z_low: float = Form(
+            -0.3, description="预览高度下限（相对地面，米；用来去掉地下噪点）"),
+        preview_z_high: float = Form(
+            2.5, description="预览高度上限（相对地面，米；用来去掉天花板）"),
+        preview_clip_to_grid: bool = Form(
+            True, description="预览是否按栅格范围裁剪（去掉远处的走廊/反射离群点）"),
         session: Session = Depends(get_session),
         user: Users = Depends(get_current_user)
 ):
@@ -1040,6 +1143,13 @@ async def import_map_package(
         map_obj.tf_pitch_deg = None
         map_obj.tf_roll_deg = None
         map_obj.tf_affine = None
+
+        # 前端展示用低模点云（原始点云保持不变；失败不影响导入）
+        preview_meta = _generate_preview(map_obj, pts, preview_leaf_size,
+                                         preview_z_low, preview_z_high, preview_clip_to_grid)
+        if preview_meta.get("error"):
+            warnings.append("预览点云生成失败：%s" % preview_meta["error"])
+
         session.add(map_obj)
         session.commit()
         session.refresh(map_obj)
@@ -1060,6 +1170,7 @@ async def import_map_package(
             "frame_source": frame_source,
             "ros_yaml": meta or None,
             "ros_files": ros_files,
+            "preview": preview_meta,
             "warnings": warnings,
             "elapsed_ms": int((time.time() - started) * 1000),
         }
@@ -1086,6 +1197,72 @@ async def import_map_package(
                 shutil.rmtree(temp_dir, ignore_errors=True)
         except Exception as exc:
             logger.warning("清理临时目录失败 %s: %s" % (temp_dir, exc))
+
+@router.post("/{map_id}/preview/regenerate", summary="重新生成前端预览点云（不重传、不动原始点云）")
+async def regenerate_preview(
+        map_id: int = ApiPath(..., description="地图ID"),
+        leaf_size: float = Query(0.25, description="预览体素边长（米）；0=删除预览"),
+        z_low: float = Query(-0.3, description="预览高度下限（相对地面，米）"),
+        z_high: float = Query(2.5, description="预览高度上限（相对地面，米）"),
+        clip_to_grid: bool = Query(True, description="是否按栅格范围裁剪远处的离群点"),
+        session: Session = Depends(get_session),
+        user: Users = Depends(get_current_user)
+):
+    """用已上传的**原始点云**重新生成前端展示用的低模点云。
+
+    用途：
+
+    - 老地图（上传时还没做预览）一键补生成，**不用重新上传**；
+    - 前端还嫌重时换更粗的体素（例如 0.35）；
+    - `leaf_size=0` 表示删除预览。
+
+    不修改 `pointcloud_file_path`，原始点云与栅格都不动。裁剪范围取自栅格帧
+    （`grid_origin / width / height / resolution`），高度范围相对地面（z 的 5% 分位）。
+    """
+    if not user.isAdmin:
+        return resp_400(msg="仅管理员可操作")
+    map_obj = session.get(Map, map_id)
+    if not map_obj:
+        return resp_400(msg="地图不存在")
+    src = map_obj.pointcloud_file_path
+    if not src or not os.path.exists(src):
+        return resp_400(msg="该地图没有点云文件，请先上传")
+
+    started = time.time()
+    xyz = None
+    before_points = 0
+    if leaf_size and leaf_size > 0:
+        try:
+            xyz = read_pcd_xyz(src)
+        except PcdFormatError as e:
+            return resp_400(msg=str(e))
+        before_points = int(len(xyz))
+
+    old_preview = map_obj.preview_file_path
+    meta = _generate_preview(map_obj, xyz, leaf_size, z_low, z_high, clip_to_grid)
+    if meta.get("error"):
+        session.rollback()
+        return resp_400(msg="生成失败：%s" % meta["error"])
+
+    session.add(map_obj)
+    session.commit()
+    session.refresh(map_obj)
+
+    # 换体素/换裁剪后文件名可能变化，清掉旧文件
+    if old_preview and old_preview != map_obj.preview_file_path and os.path.exists(old_preview):
+        try:
+            os.remove(old_preview)
+        except Exception as exc:
+            logger.warning("删除旧预览文件失败 %s: %s" % (old_preview, exc))
+
+    return resp_200(msg=("预览已删除" if meta.get("skipped") else "预览点云已生成"), data={
+        "map_id": map_id,
+        "original_points": before_points,
+        "preview": meta,
+        "preview_file_url": _file_url(map_obj.preview_file_path),
+        "elapsed_ms": int((time.time() - started) * 1000),
+    })
+
 
 @router.get("/{map_id}/ros-map", summary="导出 ROS map_server 用的地图（.pgm + .yaml）", description=MAP_ROS)
 async def export_ros_map(

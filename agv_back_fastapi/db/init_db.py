@@ -39,6 +39,9 @@ _COLUMN_MIGRATIONS = {
         "tf_scale": "FLOAT", "tf_rot_deg": "FLOAT", "tf_tx": "FLOAT", "tf_ty": "FLOAT",
         "tf_pitch_deg": "FLOAT", "tf_roll_deg": "FLOAT", "tf_affine": "VARCHAR",
         "grid_flip_x": "BOOLEAN DEFAULT 0", "grid_flip_y": "BOOLEAN DEFAULT 0",
+        # 前端展示用预览点云
+        "preview_file_path": "VARCHAR", "preview_file_size": "INTEGER",
+        "preview_point_count": "INTEGER", "preview_leaf_size": "FLOAT", "preview_z_range": "VARCHAR",
     },
 }
 
