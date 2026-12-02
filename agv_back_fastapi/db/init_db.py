@@ -21,7 +21,8 @@ _COLUMN_MIGRATIONS = {
              # 3D 模型（GLB）与显示参数
              "model_url": "VARCHAR", "model_file_path": "VARCHAR", "model_file_size": "INTEGER",
              "model_file_upload_time": "DATETIME",
-             "model_scale": "FLOAT DEFAULT 1.0", "model_yaw_offset": "FLOAT DEFAULT 0.0"},
+             "model_scale": "FLOAT DEFAULT 1.0", "model_yaw_offset": "FLOAT DEFAULT 0.0",
+             "model_roll_offset": "FLOAT DEFAULT 0.0", "model_pitch_offset": "FLOAT DEFAULT 0.0"},
     "maps": {
         "map_type": "VARCHAR DEFAULT 'tianditu'",
         "lon_min": "FLOAT", "lat_min": "FLOAT", "lon_max": "FLOAT", "lat_max": "FLOAT",
@@ -51,7 +52,8 @@ _COLUMN_BACKFILL = {
     "sites": {"stop_mode": "'timed'"},
     "paths": {"is_temp": "0", "map_type": "'tianditu'"},
     "maps": {"map_type": "'tianditu'"},
-    "cars": {"model_scale": "1.0", "model_yaw_offset": "0.0"},
+    "cars": {"model_scale": "1.0", "model_yaw_offset": "0.0",
+             "model_roll_offset": "0.0", "model_pitch_offset": "0.0"},
 }
 
 

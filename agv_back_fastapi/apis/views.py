@@ -32,6 +32,8 @@ def car_payload(car: Cars, map_ids: List[int], map_names: Dict[int, str]) -> dic
         # 3D 模型：前端在地图上按 pc_x/pc_y/pc_yaw 摆放模型时用
         "model_url" : car.model_url,
         "model_scale" : car.model_scale if car.model_scale is not None else 1.0,
+        "model_roll_offset" : car.model_roll_offset if car.model_roll_offset is not None else 0.0,
+        "model_pitch_offset" : car.model_pitch_offset if car.model_pitch_offset is not None else 0.0,
         "model_yaw_offset" : car.model_yaw_offset if car.model_yaw_offset is not None else 0.0,
         "model_file_size" : car.model_file_size,
         "map_ids" : map_ids,

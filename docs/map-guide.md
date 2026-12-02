@@ -1203,7 +1203,11 @@ POST /admin/maps/{id}/preview/regenerate?leaf_size=0.25
 | `model_file_size` | int | 文件大小（字节） |
 | `model_file_upload_time` | datetime | 上传时间 |
 | `model_scale` | float | **缩放比例**（默认 `1.0` = 模型单位就是米） |
-| `model_yaw_offset` | float | 朝向偏移（度），glb 正面与 `pc_yaw=0` 不重合时校正 |
+| `model_roll_offset` | float | 横滚偏移（度，绕 X 轴） |
+| `model_pitch_offset` | float | 俯仰偏移（度，绕 Y 轴） |
+| `model_yaw_offset` | float | 朝向偏移（度，绕 Z 轴） |
+
+> 三个偏移都是「模型自身姿态」的安装误差校正，与 `pc_roll/pc_pitch/pc_yaw`（车端上报的实时姿态，ROS RPY）**相加**后使用。
 
 `GET /api/cars/list`、`GET /api/maps/{id}/cars` 都会返回这些字段。
 
@@ -1247,32 +1251,51 @@ DELETE /api/cars/{car_id}/model      # 清空字段 + 删除文件
 PUT /api/cars/{car_id}/update
 Content-Type: application/json
 
-{ "model_scale": 0.8, "model_yaw_offset": 90 }
+{ "model_scale": 0.8, "model_roll_offset": 0, "model_pitch_offset": 0, "model_yaw_offset": 90 }
 ```
 
 - `model_scale` 必须 > 0，否则返回 400；
+- 三个 offset 单位都是**度**，可正可负；
 - `model_url` 也可以在这里直接传（清空传 `null`），适合「模型已挂在 CDN 上」的情况。
 
-### 25.4 前端渲染建议
+### 25.4 前端渲染建议（三轴）
 
 ```js
-// 车列表 -> 地图上摆放模型
+const DEG = Math.PI / 180;
+
 const car = cars.find(c => c.car_id === id);
 if (car.model_url) {
   loadGLB(car.model_url).then(model => {
-    model.position.set(car.pc_x, 0, -car.pc_y);          // 注意地图 y 轴方向
-    model.rotation.y = -THREE.MathUtils.degToRad(car.pc_yaw + (car.model_yaw_offset || 0));
+    // 1) 车端 6DoF（ROS RPY，度） + 模型安装偏移（度）
+    const roll  = ((car.pc_roll  ?? 0) + (car.model_roll_offset  ?? 0)) * DEG;
+    const pitch = ((car.pc_pitch ?? 0) + (car.model_pitch_offset ?? 0)) * DEG;
+    const yaw   = ((car.pc_yaw   ?? 0) + (car.model_yaw_offset   ?? 0)) * DEG;
+
+    // 2) 位置：点云米制 (x, y, z)，按场景坐标轴映射
+    //    three.js 是 Y-up：ROS 的 (x前, y左, z上) → 场景 (x, z, -y)
+    model.position.set(car.pc_x ?? 0, car.pc_z ?? 0, -(car.pc_y ?? 0));
+
+    // 3) 姿态：ROS 用 ZYX（yaw→pitch→roll），three.js 里显式指定顺序
+    model.rotation.set(pitch, -yaw, roll, 'YXZ');
+
+    // 4) 缩放
     model.scale.setScalar(car.model_scale ?? 1.0);
+
     scene.add(model);
   });
 }
 ```
 
-3 个容易踩的点：
+四个容易踩的点：
 
 1. **缩放**只有一个来源：`car.model_scale`（不要在地图配置里再乘一次）；
-2. **朝向**：`pc_yaw` 是「+x 轴为 0、逆时针为正」，glb 的正面多数是 `-z` 或 `+x`，用 `model_yaw_offset` 一次性校正；
-3. **位置**：`pc_x/pc_y` 是点云米制坐标，与地图栅格用 `grid_origin/resolution` 换算出来的位置一致。
+2. **三轴偏移是「相加」**：`pc_roll + model_roll_offset`，不是替换；
+3. **欧拉角顺序**：ROS 是 ZYX（yaw→pitch→roll），three.js 默认 XYZ —— 用 `rotation.set(..., 'YXZ')`
+   或按你的场景调整；**符号也取决于坐标系**（Y-up 时 yaw 通常要取负）；
+4. **位置**：`pc_x/pc_y/pc_z` 都是点云米制坐标，`pc_z` 现在有值，可以直接用来做模型离地高度。
+
+> 前端若是 Cesium / 自研引擎，只要保证顺序：**先按 `pc_*` 定位 → 再叠加模型 offset → 最后乘 scale**，
+> 具体轴映射按各自坐标系来。`pc_roll/pc_pitch` 一直都有上报（6DoF），之前只是只用了 `pc_yaw`。
 
 
 

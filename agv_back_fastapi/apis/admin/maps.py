@@ -1726,8 +1726,8 @@ async def delete_map(
     for other in session.exec(select(Map).where(Map.fallback_map_id == map_id)).all():
         other.fallback_map_id = None
         session.add(other)
-    # 删除数据库前，清理点云与栅格两个磁盘文件
-    for path in (map_obj.pointcloud_file_path, map_obj.grid_file_path):
+    # 删除数据库前，清理点云 / 栅格 / 预览三个磁盘文件
+    for path in (map_obj.pointcloud_file_path, map_obj.grid_file_path, map_obj.preview_file_path):
         if path and os.path.exists(path):
             try:
                 os.remove(path)

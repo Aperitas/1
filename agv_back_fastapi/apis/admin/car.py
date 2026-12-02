@@ -136,8 +136,14 @@ class CarCreateIn(BaseModel):
     model_scale: Optional[float] = Field(
         default=1.0, description="模型显示缩放比例（模型单位 → 地图米制；1.0=模型本身就是米）",
     )
+    model_roll_offset: Optional[float] = Field(
+        default=0.0, description="模型横滚偏移（度，绕 X 轴）",
+    )
+    model_pitch_offset: Optional[float] = Field(
+        default=0.0, description="模型俯仰偏移（度，绕 Y 轴）",
+    )
     model_yaw_offset: Optional[float] = Field(
-        default=0.0, description="模型朝向偏移（度）：glb 正面与 pc_yaw=0 不重合时用来校正",
+        default=0.0, description="模型朝向偏移（度，绕 Z 轴）",
     )
 
 @car_api.post("/create", summary="新增小车")
@@ -181,6 +187,8 @@ async def create_car(
             # 3D 模型（可先填外部 URL，也可之后用上传接口替换成 /static/models/...）
             model_url=data.model_url,
             model_scale=data.model_scale if data.model_scale is not None else 1.0,
+            model_roll_offset=data.model_roll_offset if data.model_roll_offset is not None else 0.0,
+            model_pitch_offset=data.model_pitch_offset if data.model_pitch_offset is not None else 0.0,
             model_yaw_offset=data.model_yaw_offset if data.model_yaw_offset is not None else 0.0,
         )
         session.add(new_car)
@@ -228,11 +236,18 @@ class CarUpdateIn(BaseModel):
     model_scale: Optional[float] = Field(
         default=None, description="模型显示缩放比例（模型单位 → 地图米制）；传 0 或负数会被拒绝",
     )
+    model_roll_offset: Optional[float] = Field(
+        default=None, description="模型横滚偏移（度，绕 X 轴）",
+    )
+    model_pitch_offset: Optional[float] = Field(
+        default=None, description="模型俯仰偏移（度，绕 Y 轴）",
+    )
     model_yaw_offset: Optional[float] = Field(
-        default=None, description="模型朝向偏移（度）",
+        default=None, description="模型朝向偏移（度，绕 Z 轴）",
     )
 
-    @validator("weight", "lon", "lat", "yaw", "status", "model_scale", "model_yaw_offset", pre=True)
+    @validator("weight", "lon", "lat", "yaw", "status", "model_scale",
+               "model_roll_offset", "model_pitch_offset", "model_yaw_offset", pre=True)
     def _blank_to_none(cls, value):
         return blank_to_none(value)
 

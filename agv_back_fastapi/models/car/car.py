@@ -65,7 +65,9 @@ class Cars(SQLModel, table=True):
     model_file_size: Optional[int] = Field(default=None, description="模型文件大小（字节）")
     model_file_upload_time: Optional[datetime] = Field(default=None, description="模型上传时间")
     model_scale: Optional[float] = Field(default=1.0, description="模型显示缩放比例（模型单位 → 地图米制；1.0=模型本身即为米）")
-    model_yaw_offset: Optional[float] = Field(default=0.0, description="模型朝向偏移（度）：glb 正面与 pc_yaw=0 不重合时用来校正")
+    model_roll_offset: Optional[float] = Field(default=0.0, description="模型横滚偏移（度，绕 X 轴）：glb 姿态与 pc_roll 不重合时校正")
+    model_pitch_offset: Optional[float] = Field(default=0.0, description="模型俯仰偏移（度，绕 Y 轴）：glb 姿态与 pc_pitch 不重合时校正")
+    model_yaw_offset: Optional[float] = Field(default=0.0, description="模型朝向偏移（度，绕 Z 轴）：glb 正面与 pc_yaw=0 不重合时校正")
 
     control_mode: Optional[str] = Field(default="AUTO", description="控制模式: MANUAL / AUTO / TRACKING")
     tracking_path_id: Optional[int] = Field(default=None, description="寻迹模式下正在寻迹的路线ID")
