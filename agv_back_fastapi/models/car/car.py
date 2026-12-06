@@ -69,6 +69,16 @@ class Cars(SQLModel, table=True):
     model_pitch_offset: Optional[float] = Field(default=0.0, description="模型俯仰偏移（度，绕 Y 轴）：glb 姿态与 pc_pitch 不重合时校正")
     model_yaw_offset: Optional[float] = Field(default=0.0, description="模型朝向偏移（度，绕 Z 轴）：glb 正面与 pc_yaw=0 不重合时校正")
 
+    # ===== 车端调试面板（网页面板）代理信息：前端通过后端转发操控车辆 =====
+    panel_url: Optional[str] = Field(
+        default=None,
+        description="车端面板地址（如 http://39.108.77.178:16004）；为空表示该车没有面板",
+    )
+    panel_auth: Optional[str] = Field(
+        default=None,
+        description="面板 Basic Auth，格式 user:password；面板未设密码时留空",
+    )
+
     control_mode: Optional[str] = Field(default="AUTO", description="控制模式: MANUAL / AUTO / TRACKING")
     tracking_path_id: Optional[int] = Field(default=None, description="寻迹模式下正在寻迹的路线ID")
 

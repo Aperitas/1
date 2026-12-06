@@ -145,6 +145,14 @@ class CarCreateIn(BaseModel):
     model_yaw_offset: Optional[float] = Field(
         default=0.0, description="模型朝向偏移（度，绕 Z 轴）",
     )
+    panel_url: Optional[str] = Field(
+        default=None,
+        description="车端网页面板地址，如 http://39.108.77.178:16004（前端通过 /api/cars/{id}/panel/* 代理访问）",
+    )
+    panel_auth: Optional[str] = Field(
+        default=None, description="面板 Basic Auth，格式 user:password；面板未设密码时不传",
+    )
+
 
 @car_api.post("/create", summary="新增小车")
 async def create_car(
@@ -190,6 +198,9 @@ async def create_car(
             model_roll_offset=data.model_roll_offset if data.model_roll_offset is not None else 0.0,
             model_pitch_offset=data.model_pitch_offset if data.model_pitch_offset is not None else 0.0,
             model_yaw_offset=data.model_yaw_offset if data.model_yaw_offset is not None else 0.0,
+            # 车端面板代理
+            panel_url=(data.panel_url or None),
+            panel_auth=(data.panel_auth or None),
         )
         session.add(new_car)
         session.commit()
@@ -245,6 +256,13 @@ class CarUpdateIn(BaseModel):
     model_yaw_offset: Optional[float] = Field(
         default=None, description="模型朝向偏移（度，绕 Z 轴）",
     )
+    panel_url: Optional[str] = Field(
+        default=None,
+        description="车端网页面板地址，如 http://39.108.77.178:16004；传 null 表示清空（不再允许代理）",
+    )
+    panel_auth: Optional[str] = Field(
+        default=None, description="面板 Basic Auth（user:password）；传 null 表示清空",
+    )
 
     @validator("weight", "lon", "lat", "yaw", "status", "model_scale",
                "model_roll_offset", "model_pitch_offset", "model_yaw_offset", pre=True)
@@ -271,7 +289,12 @@ async def update_car(
         
     try:
         # 遍历传入的字段并更新；map_ids 不是 Cars 的列，单独处理
-        update_data = clean_update(data, allow_null={"description", "model_url"})
+        update_data = clean_update(data, allow_null={"description", "model_url", "panel_url", "panel_auth"})
+        if "panel_url" in update_data and update_data["panel_url"]:
+            url = str(update_data["panel_url"]).strip()
+            if not url.startswith(("http://", "https://")):
+                return resp_400(msg="panel_url 必须以 http:// 或 https:// 开头")
+            update_data["panel_url"] = url.rstrip("/")
         if "model_scale" in update_data and update_data["model_scale"] is not None:
             if float(update_data["model_scale"]) <= 0:
                 return resp_400(msg="model_scale 必须大于 0（1.0 表示模型本身即为米）")
@@ -306,6 +329,9 @@ async def update_car(
             session.commit()
 
         result = car.dict()
+        result.pop("panel_auth", None)          # 面板密码不下发
+        result["has_panel_auth"] = bool(car.panel_auth)
+        result["panel_ready"] = bool(car.panel_url)
         result["map_ids"] = _get_car_map_ids(session, car.id)
         result["video_streams"] = parse_streams(car.video_streams)
         logger.info(f"管理员 {user.name} 修改了小车 {car_id} 的信息")

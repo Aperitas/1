@@ -22,7 +22,9 @@ _COLUMN_MIGRATIONS = {
              "model_url": "VARCHAR", "model_file_path": "VARCHAR", "model_file_size": "INTEGER",
              "model_file_upload_time": "DATETIME",
              "model_scale": "FLOAT DEFAULT 1.0", "model_yaw_offset": "FLOAT DEFAULT 0.0",
-             "model_roll_offset": "FLOAT DEFAULT 0.0", "model_pitch_offset": "FLOAT DEFAULT 0.0"},
+             "model_roll_offset": "FLOAT DEFAULT 0.0", "model_pitch_offset": "FLOAT DEFAULT 0.0",
+             # 车端面板代理
+             "panel_url": "VARCHAR", "panel_auth": "VARCHAR"},
     "maps": {
         "map_type": "VARCHAR DEFAULT 'tianditu'",
         "lon_min": "FLOAT", "lat_min": "FLOAT", "lon_max": "FLOAT", "lat_max": "FLOAT",

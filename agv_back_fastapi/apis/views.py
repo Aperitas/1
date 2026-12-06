@@ -60,6 +60,10 @@ def car_payload(car: Cars, map_ids: List[int], map_names: Dict[int, str]) -> dic
         "model_pitch_offset" : car.model_pitch_offset if car.model_pitch_offset is not None else 0.0,
         "model_yaw_offset" : car.model_yaw_offset if car.model_yaw_offset is not None else 0.0,
         "model_file_size" : car.model_file_size,
+        # 车端面板（前端通过 /api/cars/{id}/panel/* 代理操控；密码不下发，只给标记）
+        "panel_url" : car.panel_url,
+        "panel_ready" : bool(car.panel_url),
+        "has_panel_auth" : bool(car.panel_auth),
         "map_ids" : map_ids,
         "maps" : [{"id" : mid,"name" : map_names.get(mid)} for mid in map_ids],
     }

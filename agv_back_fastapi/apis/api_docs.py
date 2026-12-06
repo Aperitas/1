@@ -108,6 +108,7 @@ CAR_POSE = section("## 20.")
 CAR_MANIFEST = section("## 23.")
 MAP_ROS = section("## 21.")
 CAR_MODEL = section("## 25.")
+CAR_PANEL = section("## 27.")
 GRID_FLIP = section("### 5.4")
 SELF_TEST = section("## 22.")
 

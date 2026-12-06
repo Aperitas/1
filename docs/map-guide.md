@@ -1365,3 +1365,122 @@ if (car.model_url) {
 
 
 
+
+---
+
+## 27. 车端面板代理（前端遥控车辆）
+
+车端有一块**网页面板**（`agv_client.mapui`，机器狗上是 `http://39.108.77.178:16004`），提供地图上传、建图、定位、导航、**键盘遥控**。
+前端不直连这个端口，而是统一走本服务的代理：
+
+```
+浏览器 ──► /api/cars/{car_id}/panel/api/teleop/cmd ──► {panel_url}/api/teleop/cmd
+        （JWT 鉴权）                                  （车端面板）
+```
+
+### 27.1 为什么走代理
+
+| 好处 | 说明 |
+|---|---|
+| 统一鉴权 | 前端只认本服务 token，不用给每个客户端发面板端口 |
+| 操作留痕 | 后端记录「谁在什么时候遥控了哪台车」（20Hz 的 `/api/teleop/cmd` 不记，避免刷屏） |
+| 多车统一 | 每台车只是 `panel_url` 不同，前端代码不用改 |
+| 端口收敛 | 面板端口只需对**后端**可达（frp / 内网），不必对公网全开 |
+
+### 27.2 配置（管理员）
+
+```http
+PUT /api/cars/3/update
+{
+  "panel_url": "http://39.108.77.178:16004",
+  "panel_auth": "user:password"        // 面板没设密码就不传
+}
+```
+
+| 字段 | 说明 |
+|---|---|
+| `panel_url` | 面板根地址，必须 `http://` / `https://`，末尾斜杠会自动去掉；传 `null` 表示关闭代理 |
+| `panel_auth` | 面板 Basic Auth，格式 `user:password`；**不会下发给前端**（列表只返回 `has_panel_auth`） |
+
+车辆输出新增：
+
+```json
+{
+  "panel_url": "http://39.108.77.178:16004",
+  "panel_ready": true,
+  "has_panel_auth": false
+}
+```
+
+### 27.3 代理接口
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/cars/{id}/panel/` | 面板页面（HTML，内部 `/api/...` 已自动改写成代理路径，可直接 iframe） |
+| GET | `/api/cars/{id}/panel/api/teleop/status` | 链路状态、前方障碍、机身高度、速度倍率 |
+| POST | `/api/cars/{id}/panel/api/teleop/ready` | 一键就绪（切手动速度源 + 启用遥控） |
+| POST | `/api/cars/{id}/panel/api/teleop/cmd` | 速度指令，**建议 10~20Hz** |
+| POST | `/api/cars/{id}/panel/api/teleop/speed` | 速度倍率 `{"scale": 1.0}`（0.2~1.6） |
+| POST | `/api/cars/{id}/panel/api/teleop/stop` | 停止 |
+| POST | `/api/cars/{id}/panel/api/ros/service` | 调白名单 ROS 服务（stand / lie_down / enable 等，需 `confirm`） |
+
+其余路径一律透传（方法 / query / body / 状态码 / Content-Type）。
+
+### 27.4 前端遥控最小流程
+
+```js
+const base = `/api/cars/${carId}/panel`;
+
+// 1) 就绪（把 safety_mux 速度源切到手动 + 启用遥控发布）
+await fetch(`${base}/api/teleop/ready`, { method: 'POST' });
+
+// 2) 站立 + 使能（危险操作需要 confirm）
+await fetch(`${base}/api/ros/service`, {
+  method: 'POST', headers: {'Content-Type': 'application/json'},
+  body: JSON.stringify({ name: '/go2_bridge/stand' })
+});
+await fetch(`${base}/api/ros/service`, {
+  method: 'POST', headers: {'Content-Type': 'application/json'},
+  body: JSON.stringify({ name: '/go2_bridge/enable', args: '{data: true}', confirm: true })
+});
+
+// 3) 遥控（按住 → 20Hz 发；松开 → 发 0）
+//    vx/vy/wz 是 -1~1 的归一化值，实际速度 = 值 × 基准值 × 倍率
+const timer = setInterval(() => {
+  fetch(`${base}/api/teleop/cmd`, {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ vx: 1.0, vy: 0, wz: 0 })     // 前进
+  });
+}, 50);
+
+// 4) 松手 / 离开页面
+clearInterval(timer);
+fetch(`${base}/api/teleop/cmd`, { method: 'POST', headers: {'Content-Type': 'application/json'},
+  body: JSON.stringify({ vx: 0, vy: 0, wz: 0 }) });
+```
+
+> ⚠️ 车端 **0.6 秒收不到新指令就自动归零**，所以必须持续发（松手时发 0 或直接停发都安全）。
+
+### 27.5 速度含义
+
+```
+实际下发 = 归一化值(-1~1) × 基准值 × 倍率
+基准值：vx 0.30 m/s、vy 0.30 m/s、wz 0.60 rad/s；倍率 0.2 ~ 1.6
+```
+
+`/api/cars/{id}/panel/api/teleop/status` 的 `limits` 字段就是当前生效上限，可直接展示。
+
+### 27.6 安全性
+
+- 只转发到 `panel_url` 的 **同一 origin**，路径穿越 / 绝对 URL 会被拒绝；
+- 上游错误码原样返回（405/404 等），连接失败返回 **502** 并提示检查 frp 隧道；超时返回 **504**；
+- 前端拿不到 `panel_auth`，也拿不到车端任何凭据；
+- 遥控类高频接口不写业务日志，其余接口记录操作人。
+
+### 27.7 车端面板端口
+
+| 车 | 面板本地 | frp 公网端口 | 说明 |
+|---|---|---|---|
+| 机器狗 | `127.0.0.1:8088` | `39.108.77.178:16004` | 需在阿里云安全组放行 TCP 16004（若只给后端用，可不放行） |
+| 轮椅 | 同 | 待分配 | 上线后再配 |
+
