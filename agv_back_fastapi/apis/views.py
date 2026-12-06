@@ -1,18 +1,42 @@
 """
 接口输出格式辅助函数（避免多处返回结构不一致）。
 """
+from datetime import datetime
 from typing import Dict, List
 
+from core import settings
 from models.car.car import Cars
 from utils.video_streams import parse_streams
 
 
 def car_payload(car: Cars, map_ids: List[int], map_names: Dict[int, str]) -> dict :
-    """ 车辆信息的标准输出结构（车列表 / 地图详情共用） """
+    """ 车辆信息的标准输出结构（车列表 / 地图详情共用）
+
+    在线判定：`last_heartbeat` 在 `settings.CAR_OFFLINE_SECONDS` 内才算在线。
+    - `online`：是否在线（前端据此显示「离线 / 空闲 / 工作中…」）
+    - `status_effective`：离线时强制为 0（关机），前端可直接用它替代 `status`
+    - `offline_seconds`：距上次心跳多少秒（没有心跳为 null）
+    """
+    now = datetime.now()
+    heartbeat = car.last_heartbeat
+    offline_seconds = None
+    if heartbeat is not None:
+        try:
+            offline_seconds = max(0, int((now - heartbeat).total_seconds()))
+        except Exception:
+            offline_seconds = None
+    timeout = int(getattr(settings, "CAR_OFFLINE_SECONDS", 60))
+    online = offline_seconds is not None and offline_seconds <= timeout
+    status_value = int(car.status) if car.status is not None else 0
+
     return {
         "car_id" : car.id,
         "name" : car.name,
-        "status" : car.status,
+        "status" : status_value,
+        "status_effective" : status_value if online else 0,
+        "online" : online,
+        "last_heartbeat" : heartbeat.strftime("%Y-%m-%dT%H:%M:%S") if heartbeat else None,
+        "offline_seconds" : offline_seconds,
         "control_mode" : car.control_mode,
         "tracking_path_id" : car.tracking_path_id,
         "yaw" : car.yaw,

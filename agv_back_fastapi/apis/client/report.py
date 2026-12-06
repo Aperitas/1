@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends
 from sqlmodel import Session, select
 
 from db.session import get_session
-from models.car import Cars
+from models.car import Cars, CarStatus
 from models.car.map_link import CarMapLink
 from models.map import Map
 from utils.coords import (
@@ -146,6 +146,9 @@ async def car_status_report(data: CarReportIn, session: Session = Depends(get_se
             setattr(car, key, pose[key])
 
     car.last_heartbeat = datetime.now()
+    # 被「离线判定」置为关机的车，重新上报即视为上线 → 恢复「空闲」
+    if car.status == CarStatus.INACTIVATE:
+        car.status = CarStatus.FREE
 
     session.add(car)
     session.commit()

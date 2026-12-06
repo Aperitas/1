@@ -71,6 +71,12 @@ class Settings(BaseSettings):
         
     TIANDITU_KEY: str = "c6fbb80be2f3c2677985f6d44683437d"  # 天地图服务器端 Key
 
+    # ===== 车辆在线判定 =====
+    # 车端默认 0.5s 上报一次；超过该秒数没有心跳就视为「离线」（status 置为 0=关机）
+    CAR_OFFLINE_SECONDS: int = 60
+    # 离线扫描间隔（秒）
+    CAR_OFFLINE_SCAN_SECONDS: int = 30
+
 
     class Config:
         case_sensitive = True  # 区分大小写

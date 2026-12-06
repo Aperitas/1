@@ -1297,5 +1297,71 @@ if (car.model_url) {
 > 前端若是 Cesium / 自研引擎，只要保证顺序：**先按 `pc_*` 定位 → 再叠加模型 offset → 最后乘 scale**，
 > 具体轴映射按各自坐标系来。`pc_roll/pc_pitch` 一直都有上报（6DoF），之前只是只用了 `pc_yaw`。
 
+---
+
+## 26. 车辆在线 / 离线判定（`status` vs `online`）
+
+### 26.1 问题
+
+`cars.status` 是**持久化**字段（0关机 / 1空闲 / 2工作中 / 3暂停 / 4充电 / 5故障），
+以前只有"人工设置"和"创建时写死 FREE"，**没有任何心跳判定**，于是：
+
+- 工控机根本没开 → 仍显示「空闲」
+- 一批从未上线的测试车 → 全部「空闲」
+- 前端只能拿 `status != 0` 当作"在线"，统计结果不可信
+
+### 26.2 现在的行为
+
+`GET /api/cars/list`、`/api/maps/{id}/cars`、`PUT /api/cars/{id}/update` 等返回**新增 4 个字段**：
+
+```json
+{
+  "status": 1,
+  "status_effective": 1,          // 离线时强制为 0
+  "online": true,
+  "last_heartbeat": "2026-12-06T19:49:16",
+  "offline_seconds": 0
+}
+```
+
+| 字段 | 含义 |
+|---|---|
+| `online` | `last_heartbeat` 在 `CAR_OFFLINE_SECONDS`（默认 60s）内 → `true` |
+| `status_effective` | 在线时 = `status`，**离线时 = 0（关机）** —— 前端直接用它显示 |
+| `last_heartbeat` | 最后一次上报时间（没有上报过为 `null`） |
+| `offline_seconds` | 距上次心跳多少秒（没有心跳为 `null`） |
+
+后台定时任务（`register/timer.py: markOfflineCars`）：
+
+```
+每 CAR_OFFLINE_SCAN_SECONDS（默认 30s）扫一次：
+  last_heartbeat 为空 或 早于 now-60s，且 status ∈ {1 空闲, 2 工作中, 3 暂停}
+    → status = 0（关机）
+```
+
+- **不会覆盖**人工设置的「充电(4) / 故障(5)」；
+- 车端重新上报时，若 `status == 0` 会自动恢复成 **1（空闲）**（见 `/report/car_status`）；
+- 启动后 10 秒先扫一次，把历史脏数据清掉。
+
+### 26.3 前端改法（一行）
+
+```diff
+- const label = car.status === 0 ? '关机' : (car.status === 1 ? '空闲' : ...);
++ const label = car.status_effective === 0 ? '离线' : (car.status_effective === 1 ? '空闲' : ...);
+
+- const onlineCount = cars.filter(c => c.status !== 0).length;   // 旧的错误算法
++ const onlineCount = cars.filter(c => c.online).length;
+```
+
+### 26.4 配置
+
+`core/config.py`：
+
+| 配置 | 默认 | 说明 |
+|---|---|---|
+| `CAR_OFFLINE_SECONDS` | 60 | 超过多少秒没心跳算离线（车端 0.5s 一次上报，60s 很宽松） |
+| `CAR_OFFLINE_SCAN_SECONDS` | 30 | 后台扫描间隔 |
+
+
 
 
