@@ -89,7 +89,9 @@ def _resolve_pc_pose(session: Session, car, data) -> dict:
 
     empty = {"map_id": None, "pc_x": None, "pc_y": None, "pc_z": None,
              "pc_roll": None, "pc_pitch": None, "pc_yaw": None}
-    map_id = data.pc_map_id or car.pc_map_id or _single_car_map_id(session, car.id)
+    # 第 2/3 级兜底只用「车当前绑定的地图」：不能用 car.pc_map_id（可能是历史值）。
+    # 否则车解绑地图后（如尚未建图的观光车）还会拿旧 map_id 算出一串坐标，前端就画到别人的图上。
+    map_id = data.pc_map_id or _single_car_map_id(session, car.id)
     if map_id is None:
         return empty
     map_obj = session.get(Map, map_id)
@@ -144,6 +146,12 @@ async def car_status_report(data: CarReportIn, session: Session = Depends(get_se
     for key in PC_POSE_KEYS:
         if pose[key] is not None:
             setattr(car, key, pose[key])
+    # 车端没有任何坐标来源（无绑定地图 / 无定位）时，清掉过期位姿，
+    # 避免前端把上一张图的旧坐标继续画出来（观光车这类尚未建图的车尤其需要）
+    if pose["map_id"] is None and all(pose[k] is None for k in PC_POSE_KEYS):
+        car.pc_map_id = None
+        for key in PC_POSE_KEYS:
+            setattr(car, key, None)
 
     car.last_heartbeat = datetime.now()
     # 被「离线判定」置为关机的车，重新上报即视为上线 → 恢复「空闲」
