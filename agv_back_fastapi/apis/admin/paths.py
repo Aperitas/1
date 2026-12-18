@@ -19,6 +19,7 @@ from core.security import get_current_user
 from models.user import Users
 from typing import Optional
 from fastapi import Query
+from pydantic import BaseModel, Field
 from typing import List, Dict, Any
 import json
 router = APIRouter(prefix="/admin/paths", tags=["路线管理"])
@@ -412,3 +413,67 @@ async def delete_path(
     session.delete(path)
     session.commit()
     return resp_200(msg="路线已删除")
+
+
+# ===== 手动精修：整体替换路线的点列 =====
+
+class PathPointsIn(BaseModel):
+    """整体替换路线点列（手动精修后保存）"""
+    points: List[Dict[str, Any]] = Field(
+        ...,
+        description="新点列：点云米制坐标，元素形如 {\"x\": 1.2, \"y\": 3.4}（或 {\"pc_x\":.., \"pc_y\":..}）；"
+                    "也可以用 {\"type\":\"site\",\"id\":1} / {\"type\":\"waypoint\",\"id\":2} 保留原有站点/路径点节点"
+    )
+
+
+@router.put("/{path_id}/points", summary="整体替换路线点列（手动精修保存）")
+async def replace_path_points(
+        path_id: int = ApiPath(..., description="路线ID"),
+        data: PathPointsIn = Body(..., description="新点列"),
+        session: Session = Depends(get_session),
+        user: Users = Depends(get_current_user)
+):
+    """把路线的 `node_chain` 整体替换成 `points` 里的点列（手动精修 / 拖点之后保存）。
+
+    - `{"x":..,"y":..}` 或 `{"pc_x":..,"pc_y":..}` → 存成 `{"type":"point","x":..,"y":..}`（点云米制坐标）；
+    - `{"type":"site","id":N}` / `{"type":"waypoint","id":N}` → 原样保留（不改原有站点节点）；
+    - 校验规则与 `PUT /admin/paths/{path_id}` 相同（node_chain 必须合法）。
+
+    返回更新后的路线（含 map 信息 / 节点回填 pc 与经纬度）。
+    """
+    if not user.isAdmin:
+        return resp_400(msg="仅管理员可操作")
+    path = session.get(Path, path_id)
+    if not path:
+        return resp_400(msg="路线不存在")
+    raw_points = data.points or []
+    if not isinstance(raw_points, list) or len(raw_points) == 0:
+        return resp_400(msg="points 不能为空（至少要 1 个点）")
+
+    nodes: List[Dict[str, Any]] = []
+    for i, p in enumerate(raw_points):
+        if not isinstance(p, dict):
+            return resp_400(msg="points[%d] 必须是对象" % i)
+        ntype = (p.get("type") or "").lower()
+        if ntype in ("site", "waypoint") and p.get("id") is not None:
+            nodes.append({"type": ntype, "id": p["id"]})
+            continue
+        x = p.get("x") if p.get("x") is not None else p.get("pc_x")
+        y = p.get("y") if p.get("y") is not None else p.get("pc_y")
+        if x is None or y is None:
+            return resp_400(msg="points[%d] 缺少点云坐标：需要 x / y（或 pc_x / pc_y）" % i)
+        try:
+            fx, fy = float(x), float(y)
+        except (TypeError, ValueError):
+            return resp_400(msg="points[%d] 的 x / y 必须是数字" % i)
+        nodes.append({"type": "point", "x": fx, "y": fy})
+
+    error = _validate_node_chain(nodes)
+    if error:
+        return resp_400(msg=error)
+
+    path.set_nodes(nodes)
+    session.add(path)
+    session.commit()
+    session.refresh(path)
+    return resp_200(data=_path_payload(session, path), msg="点列已更新")

@@ -25,6 +25,7 @@ from utils.video_streams import dump_streams, parse_streams
 from utils.patch import blank_to_none, clean_update
 from apis.api_docs import CAR_MANIFEST, CAR_POINTS, CAR_MODEL
 from utils.resp_code import resp_200, resp_500, resp_400
+from utils.trace_store import trace_store, thin_points
 from apis.websocket.process import manager
 from pydantic import BaseModel, Field, validator
 
@@ -1028,3 +1029,123 @@ async def switch_control_mode(
             "tracking_path_id": car.tracking_path_id
         }
     )
+
+
+# ===== 轨迹记录：记录车辆实际走过的线路 → 可存成一条路线 =====
+
+class TraceStartIn(BaseModel):
+    """开始记录轨迹"""
+    map_id: Optional[int] = Field(default=None, description="记录到哪张地图；不传 = 取该车当前 pc_map_id")
+
+
+class TraceStopIn(BaseModel):
+    """结束记录轨迹：返回抽稀后的点列；给了 name 就顺手存成一条路线"""
+    min_dist: float = Field(default=0.3, description="抽稀距离（米）：相邻保留点距离小于它就丢掉（顺便去掉静止/重复点）")
+    max_points: int = Field(default=2000, description="抽稀后最多保留多少点")
+    name: Optional[str] = Field(default=None, description="给了就把轨迹存成一条路线（路线名）")
+    path_type: str = Field(default="折线", description="保存成路线时的类型：折线 / 贝塞尔曲线 / 吸附道路")
+    is_temp: bool = Field(default=False, description="是否保存为「临时路线」")
+    bind_car: bool = Field(default=True, description="保存成路线时，是否把路线绑定到记录它的这辆车（car_id）")
+
+
+@car_api.post("/{car_id}/trace/start", summary="开始记录车辆轨迹（记录实际走过的路线）")
+async def trace_start(
+    car_id: int = ApiPath(..., description="车辆ID"),
+    data: Optional[TraceStartIn] = Body(default=None, description="可选参数"),
+    session: Session = Depends(get_session),
+    user: Users = Depends(get_current_user)
+):
+    """开始记录该车的运动轨迹（用车辆上报的 pc_x / pc_y / pc_yaw，约 0.5s 一个点）。
+
+    - `map_id` 不传时取该车当前的 `pc_map_id`（即它正在跑的那张图）；
+    - 记录期间上报的位姿如果 `pc_map_id` 与记录的地图不一致，会被忽略；
+    - 同一辆车同一时刻只能有一个正在进行的记录；
+    - 结束时调用 `POST /api/cars/{car_id}/trace/stop`（可顺手存成一条路线）。
+    """
+    if not user.isAdmin:
+        return resp_400(msg="权限不足，仅管理员可操作")
+    car = session.get(Cars, car_id)
+    if not car:
+        return resp_400(msg="小车不存在")
+    map_id = (data.map_id if data else None) or car.pc_map_id
+    if map_id is None:
+        return resp_400(msg="该车当前没有 pc_map_id（未定位 / 未绑定地图），请显式传 map_id")
+    map_obj = session.get(Map, map_id)
+    if map_obj is None:
+        return resp_400(msg="地图不存在：%s" % map_id)
+    rec, err = trace_store.start(car_id, map_id)
+    if err:
+        return resp_400(msg=err)
+    logger.info("管理员 %s 开始记录小车 %s 的轨迹（map=%s）", user.name, car_id, map_id)
+    return resp_200(data=trace_store.status(car_id), msg="开始记录轨迹")
+
+
+@car_api.get("/{car_id}/trace/status", summary="查看轨迹记录状态")
+async def trace_status(
+    car_id: int = ApiPath(..., description="车辆ID"),
+    user: Users = Depends(get_current_user)
+):
+    """返回该车是否正在记录轨迹：recording / map_id / duration / count / last。"""
+    return resp_200(data=trace_store.status(car_id))
+
+
+@car_api.post("/{car_id}/trace/stop", summary="停止记录轨迹（返回抽稀点列，可选存成路线）")
+async def trace_stop(
+    car_id: int = ApiPath(..., description="车辆ID"),
+    data: Optional[TraceStopIn] = Body(default=None, description="可选参数"),
+    session: Session = Depends(get_session),
+    user: Users = Depends(get_current_user)
+):
+    """结束记录，返回抽稀后的点列（点云米制坐标 x / y，可带 yaw）。
+
+    - 抽稀：`min_dist`（默认 0.3m）→ 去掉静止点 / 重复点，`max_points` 再等间隔抽到上限；
+    - 如果传了 `name`，同时把这条轨迹存成一条路线（`node_chain` 全是 `type: point` 节点），
+      返回里带 `path_id`；
+    - 不传 `name` 就只返回点列，前端可以继续编辑后再调 `POST /admin/paths/` 保存。
+    """
+    if not user.isAdmin:
+        return resp_400(msg="权限不足，仅管理员可操作")
+    car = session.get(Cars, car_id)
+    if not car:
+        return resp_400(msg="小车不存在")
+    rec = trace_store.stop(car_id)
+    if rec is None:
+        return resp_400(msg="该车没有正在进行的轨迹记录")
+    opts = data or TraceStopIn()
+    raw = rec.get("points") or []
+    pts = thin_points(raw, opts.min_dist, opts.max_points)
+    result = {
+        "car_id": car_id,
+        "map_id": rec.get("map_id"),
+        "started_at": rec.get("started_at"),
+        "raw_count": len(raw),
+        "count": len(pts),
+        "points": pts,
+    }
+    if raw and not pts:
+        return resp_400(msg="轨迹点太少（都在 0 米内？），无法生成点列")
+    if opts.name and pts:
+        map_id = rec.get("map_id")
+        map_obj = session.get(Map, map_id) if map_id is not None else None
+        if map_obj is None:
+            return resp_400(msg="地图不存在，无法保存路线：%s" % map_id)
+        nodes = [{"type": "point", "x": p["x"], "y": p["y"]} for p in pts]
+        path = Path(
+            name=opts.name,
+            path_type=opts.path_type,
+            map_id=map_obj.id,
+            map_type=map_obj.map_type,
+            is_temp=bool(opts.is_temp),
+            car_id=car_id if opts.bind_car else None,
+        )
+        path.set_nodes(nodes)
+        session.add(path)
+        session.commit()
+        session.refresh(path)
+        result["path_id"] = path.id
+        result["path_name"] = path.name
+        logger.info("管理员 %s 把小车 %s 的轨迹存成路线：%s（path_id=%s，%d 点）",
+                    user.name, car_id, path.name, path.id, len(nodes))
+    logger.info("管理员 %s 结束记录小车 %s 的轨迹：原始 %d 点 → 抽稀后 %d 点（map=%s）",
+                user.name, car_id, len(raw), len(pts), rec.get("map_id"))
+    return resp_200(data=result, msg="轨迹记录结束")

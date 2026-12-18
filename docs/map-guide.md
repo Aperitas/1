@@ -1484,3 +1484,77 @@ fetch(`${base}/api/teleop/cmd`, { method: 'POST', headers: {'Content-Type': 'app
 | 机器狗 | `127.0.0.1:8088` | `39.108.77.178:16004` | 需在阿里云安全组放行 TCP 16004（若只给后端用，可不放行） |
 | 轮椅 | 同 | 待分配 | 上线后再配 |
 
+
+
+---
+
+## 28. 路线来源与精修：轨迹记录 / 手动画线 / 手动精修
+
+一条路线（`paths.node_chain`）的节点支持三种：
+
+| 节点类型 | 结构 | 来源 |
+|---|---|---|
+| `site` | `{"type":"site","id":1}` | 站点（带停靠/发车配置） |
+| `waypoint` | `{"type":"waypoint","id":2}` | 预先标好的路径点 |
+| `point` | `{"type":"point","x":1.2,"y":3.4}` | **点云米制坐标**（手画 / 轨迹记录 / 精修都是这种） |
+
+### 28.1 记录车辆实际走过的路线（trace）
+
+车辆上报的 `pc_x / pc_y / pc_yaw`（0.5s）会被自动累加成一条轨迹。
+
+```http
+POST /api/cars/5/trace/start          {"map_id": 32}    # map_id 可省：默认取该车 pc_map_id
+GET  /api/cars/5/trace/status                            # {recording, map_id, duration, count, last}
+POST /api/cars/5/trace/stop           {"min_dist": 0.3, "max_points": 2000,
+                                       "name": "停车场-环线", "path_type": "折线",
+                                       "is_temp": false, "bind_car": true}
+```
+
+`stop` 的行为：
+
+- **抽稀**：相邻保留点距离 < `min_dist`（默认 0.3m）的丢掉 → 顺带去掉静止点 / 重复点；
+  点数超过 `max_points` 再等间隔抽到上限（首尾保留）；
+- 返回 `{car_id, map_id, raw_count, count, points:[{t,x,y,yaw}, ...]}`；
+- 如果传了 `name`，**顺便创建一条路线**：`node_chain` 全部是 `{"type":"point","x":..,"y":..}`，
+  `map_id` = 记录的地图，`car_id` = 该车（`bind_car=false` 则不绑），返回里带 `path_id`；
+- 记录期间，`pc_map_id` 与记录地图不一致的上报点会被丢弃（换图/定位异常不会污染轨迹）；
+- 同一辆车同一时刻只能有一个记录；记录只存进程内存（重启丢失），属于短操作。
+
+### 28.2 手动在地图上画线
+
+前端在栅格/点云图上取点 → 用坐标换算接口把像素转成点云米制：
+
+```http
+GET /admin/maps/32/coords?px=1198.6&py=192.9        # → {x, y, lon, lat, px, py}
+```
+
+然后把点列存成路线：
+
+```http
+POST /admin/paths/
+{
+  "name": "手画线", "path_type": "折线", "map_id": 32,
+  "node_chain": [
+    {"type":"point","x":4.6,"y":0.56},
+    {"type":"point","x":8.0,"y":2.1}
+  ]
+}
+```
+
+> 画线只依赖「栅格像素 ↔ 点云坐标」换算（与车端定位精度无关）；
+> 车端执行时用的是同一张地图的坐标，所以线画在哪，车就按那张图的坐标走。
+
+### 28.3 手动精修（拖点后保存）
+
+```http
+PUT /admin/paths/{path_id}/points
+{ "points": [ {"x":4.6,"y":0.56}, {"pc_x":8.0,"pc_y":2.1}, {"type":"waypoint","id":3} ] }
+```
+
+- `{"x":..,"y":..}` 或 `{"pc_x":..,"pc_y":..}` → 存成 `point` 节点（点云米制坐标）；
+- `{"type":"site","id":N}` / `{"type":"waypoint","id":N}` → 原样保留（站点/路径点引用不会被破坏）；
+- **整体替换** `node_chain`；空数组、缺点坐标 → 400；
+- 返回更新后的路线（含 map 信息、节点回填 `pc` 与 `loc`）。
+
+> 等价的通用写法：`PUT /admin/paths/{path_id}` 传 `{"node_chain":[...]}`（两者都校验合法 node_chain）。
+

@@ -18,6 +18,7 @@ from datetime import datetime
 from core.logger import logger
 from apis.websocket.process import manager
 from utils.video_streams import merge_streams
+from utils.trace_store import trace_store
 
 router = APIRouter(prefix="/report", tags=["车端上报"])
 
@@ -76,9 +77,14 @@ def _resolve_pc_pose(session: Session, car, data) -> dict:
        z 与 roll/pitch 无法从 2D 经纬度换算，保持 None；
     3) 都做不到时全部 None。
     """
+    # 上报的 pc_map_id 必须是已存在的地图，否则当没传（避免把车绑到不存在的图上）
+    report_map_id = data.pc_map_id
+    if report_map_id is not None and session.get(Map, report_map_id) is None:
+        logger.warning("车辆 %s 上报的 pc_map_id=%s 不存在，已忽略", getattr(car, "id", "?"), report_map_id)
+        report_map_id = None
     if data.pc_x is not None and data.pc_y is not None:
         return {
-            "map_id": data.pc_map_id or car.pc_map_id,
+            "map_id": report_map_id or car.pc_map_id,
             "pc_x": data.pc_x,
             "pc_y": data.pc_y,
             "pc_z": data.pc_z,
@@ -91,7 +97,7 @@ def _resolve_pc_pose(session: Session, car, data) -> dict:
              "pc_roll": None, "pc_pitch": None, "pc_yaw": None}
     # 第 2/3 级兜底只用「车当前绑定的地图」：不能用 car.pc_map_id（可能是历史值）。
     # 否则车解绑地图后（如尚未建图的观光车）还会拿旧 map_id 算出一串坐标，前端就画到别人的图上。
-    map_id = data.pc_map_id or _single_car_map_id(session, car.id)
+    map_id = report_map_id or _single_car_map_id(session, car.id)
     if map_id is None:
         return empty
     map_obj = session.get(Map, map_id)
@@ -152,6 +158,10 @@ async def car_status_report(data: CarReportIn, session: Session = Depends(get_se
         car.pc_map_id = None
         for key in PC_POSE_KEYS:
             setattr(car, key, None)
+
+    # 轨迹记录（GET/POST /api/cars/{id}/trace/*）：该车正在记录时，把这次的位姿点追加进去
+    if car.pc_x is not None and car.pc_y is not None:
+        trace_store.append(car.id, car.pc_x, car.pc_y, car.pc_yaw, car.pc_map_id)
 
     car.last_heartbeat = datetime.now()
     # 被「离线判定」置为关机的车，重新上报即视为上线 → 恢复「空闲」
